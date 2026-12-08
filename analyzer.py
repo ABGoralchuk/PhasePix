@@ -3,7 +3,7 @@ Module for quantitative morphological and photometric feature extraction from SE
 Calculates area, equivalent diameter, and mean intensity from labeled segmentation masks.
 """
 
-from typing import Any, Iterable, Optional, Tuple, Union
+from typing import Any, Iterable, Optional, Sequence, Tuple, Union
 import io
 import logging
 import math
@@ -3883,30 +3883,133 @@ CLUSTER_SIZE_CLASSES: Tuple[Tuple[str, int, Optional[int]], ...] = (
     ("Large Flocs (N ≥ 10)", 10, None),
 )
 
+CLUSTER_SIZE_EXTENDED_BASE: Tuple[Tuple[str, int, Optional[int]], ...] = (
+    ("Monomers (N = 1)", 1, 1),
+    ("Dimers (N = 2)", 2, 2),
+    ("Trimers (N = 3)", 3, 3),
+    ("Small (N = 4–9)", 4, 9),
+)
 
-def _build_cluster_size_distribution(
-    cluster_sizes: Iterable[int],
-    columns: Iterable[str],
+CLUSTER_SIZE_EXTENDED_FLOCS: Tuple[Tuple[str, int, Optional[int]], ...] = (
+    ("10–19", 10, 19),
+    ("20–49", 20, 49),
+    ("50–99", 50, 99),
+    ("100–199", 100, 199),
+    ("200–499", 200, 499),
+    ("≥ 500", 500, None),
+)
+
+CLUSTER_SIZE_COLUMNS: Tuple[str, ...] = (
+    "Cluster Class",
+    "Cluster Count",
+    "Total Particles in Class",
+    "Share of Particles (%)",
+)
+
+
+def build_cluster_size_distribution(
+    component_sizes: Sequence[int],
+    binning_mode: str = "extended",
+    custom_step: int = 10,
+    max_cutoff: Optional[int] = None,
 ) -> pd.DataFrame:
     """
-    Group cluster sizes into the publication aggregation classes.
+    Group connected-component sizes ``N_agg`` into aggregation size classes.
 
-    Every class is always present (even when empty) so the bar chart and its CSV
-    export keep a stable, comparable layout between images and sessions.
+    Supports three binning modes:
+      * ``"compact"``: legacy 5 classes (1, 2, 3, 4–9, ≥ 10).
+      * ``"extended"``: detailed multi-scale breakdown for ``N >= 10``
+        (``10–19``, ``20–49``, ``50–99``, ``100–199``, ``200–499``, ``≥ 500``),
+        dynamically capped at the highest populated interval so no trailing
+        empty bars are generated.
+      * ``"custom_step"``: keeps ``1``, ``2``, ``3``, ``4–9`` and generates
+        uniform intervals of width ``custom_step`` starting at ``10`` up to
+        ``max_cutoff`` (with an overflow ``≥ max_cutoff`` bin when
+        ``max_cutoff < max(N_agg)``) or up to ``max(N_agg)`` when auto-fitted.
 
     Args:
-        cluster_sizes: Aggregation number ``N_agg`` of every connected cluster,
-            singletons included.
-        columns: Exact column order of the returned plot-data table.
+        component_sizes: Sequence of aggregation numbers ``N_agg >= 1`` for every
+            connected component (monomers ``N = 1`` included).
+        binning_mode: One of ``"compact"``, ``"extended"``, or ``"custom_step"``.
+        custom_step: Uniform bin width ``ΔN >= 1`` for ``N >= 10`` in
+            ``"custom_step"`` mode.
+        max_cutoff: Optional upper cutoff ``N_max`` for ``"custom_step"`` mode;
+            ``None`` or ``<= 0`` auto-fits up to ``max(component_sizes)``.
 
     Returns:
-        pd.DataFrame: ``Cluster Class``, ``Cluster Count``, ``Total Particles in
-        Class`` and ``Share of Particles (%)`` (Σ = 100 %).
+        pd.DataFrame: Columns ``Cluster Class``, ``Cluster Count``,
+        ``Total Particles in Class``, and ``Share of Particles (%)``.
     """
-    sizes = [int(size) for size in cluster_sizes if int(size) >= 1]
+    mode = str(binning_mode or "extended").strip().lower()
+    if mode not in {"compact", "extended", "custom_step"}:
+        raise ValueError(
+            f"Unsupported binning_mode={binning_mode!r}; expected 'compact', "
+            "'extended', or 'custom_step'."
+        )
+
+    sizes: list[int] = []
+    for raw_size in component_sizes:
+        try:
+            numeric_val = float(raw_size)
+            if not math.isfinite(numeric_val):
+                continue
+            int_val = int(numeric_val)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if int_val >= 1:
+            sizes.append(int_val)
+
     total_particles = int(sum(sizes))
+    max_n = max(sizes) if sizes else 0
+
+    if mode == "compact":
+        bins: list[Tuple[str, int, Optional[int]]] = list(CLUSTER_SIZE_CLASSES)
+    elif mode == "extended":
+        bins = list(CLUSTER_SIZE_EXTENDED_BASE)
+        if max_n >= 10:
+            last_idx = 0
+            for idx, (_lbl, lower, _upper) in enumerate(CLUSTER_SIZE_EXTENDED_FLOCS):
+                if lower <= max_n:
+                    last_idx = idx
+            bins.extend(CLUSTER_SIZE_EXTENDED_FLOCS[: last_idx + 1])
+    else:
+        try:
+            step = int(custom_step)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid custom_step={custom_step!r}.") from exc
+        if step < 1:
+            raise ValueError(f"custom_step must be >= 1, got {step}.")
+
+        cutoff: Optional[int] = None
+        if max_cutoff is not None:
+            try:
+                parsed_cutoff = int(max_cutoff)
+                if parsed_cutoff > 0:
+                    cutoff = parsed_cutoff
+            except (TypeError, ValueError, OverflowError):
+                cutoff = None
+
+        bins = list(CLUSTER_SIZE_EXTENDED_BASE)
+        if max_n >= 10:
+            if cutoff is not None and cutoff < max_n:
+                eff_cutoff = max(cutoff, 10)
+                lo = 10
+                while lo < eff_cutoff:
+                    hi = min(lo + step - 1, eff_cutoff - 1)
+                    label = f"{lo}" if lo == hi else f"{lo}–{hi}"
+                    bins.append((label, lo, hi))
+                    lo += step
+                bins.append((f"≥ {eff_cutoff}", eff_cutoff, None))
+            else:
+                lo = 10
+                while lo <= max_n:
+                    hi = lo + step - 1
+                    label = f"{lo}" if lo == hi else f"{lo}–{hi}"
+                    bins.append((label, lo, hi))
+                    lo += step
+
     records = []
-    for class_label, lower, upper in CLUSTER_SIZE_CLASSES:
+    for class_label, lower, upper in bins:
         if upper is None:
             members = [size for size in sizes if size >= lower]
         else:
@@ -3922,11 +4025,18 @@ def _build_cluster_size_distribution(
                 else 0.0
             ),
         })
-    return pd.DataFrame(records, columns=list(columns))
+    return pd.DataFrame(records, columns=list(CLUSTER_SIZE_COLUMNS))
 
 
-
-    return per_bubble_df, ads_particles_df, summary
+def _build_cluster_size_distribution(
+    cluster_sizes: Iterable[int],
+    columns: Iterable[str],
+) -> pd.DataFrame:
+    """Compatibility wrapper forwarding legacy callers to ``build_cluster_size_distribution``."""
+    df_dist = build_cluster_size_distribution(
+        list(cluster_sizes), binning_mode="compact"
+    )
+    return df_dist[list(columns)]
 
 
 def compute_matrix_coalescence_metrics(
@@ -3936,6 +4046,9 @@ def compute_matrix_coalescence_metrics(
     pixel_to_um_ratio: float = 1.0,
     contact_dilation_px: int = 3,
     bubble_mask: Optional[np.ndarray] = None,
+    binning_mode: str = "compact",
+    custom_step: int = 10,
+    max_cutoff: Optional[int] = None,
 ) -> Tuple[
     pd.DataFrame, pd.DataFrame, list[Tuple[int, int]], dict, pd.DataFrame
 ]:
@@ -4035,7 +4148,12 @@ def compute_matrix_coalescence_metrics(
 
     empty_particles = pd.DataFrame(columns=particle_columns)
     empty_clusters = pd.DataFrame(columns=cluster_columns)
-    empty_dist = _build_cluster_size_distribution([], cluster_size_columns)
+    empty_dist = build_cluster_size_distribution(
+        [],
+        binning_mode=binning_mode,
+        custom_step=custom_step,
+        max_cutoff=max_cutoff,
+    )[cluster_size_columns]
 
     if (
         df is None
@@ -4380,11 +4498,14 @@ def compute_matrix_coalescence_metrics(
         ).reset_index(drop=True)
 
 
-    # Aggregation classes (Monomers / Dimers / Trimers / 4-9 / >=10)
+    # Aggregation classes (compact / extended / custom_step)
     cluster_sizes_all = [int(len(members)) for members in cluster_members.values()]
-    cluster_size_dist_df = _build_cluster_size_distribution(
-        cluster_sizes_all, cluster_size_columns
-    )
+    cluster_size_dist_df = build_cluster_size_distribution(
+        cluster_sizes_all,
+        binning_mode=binning_mode,
+        custom_step=custom_step,
+        max_cutoff=max_cutoff,
+    )[cluster_size_columns]
 
     total_globules = int(n_nodes)
     multi_sizes = [size for size in cluster_sizes_all if size >= 2]

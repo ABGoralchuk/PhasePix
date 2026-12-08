@@ -680,6 +680,229 @@ def build_coordination_plot_table(z_values) -> pd.DataFrame:
     return table
 
 
+CLUSTER_SIZE_METRIC_CONFIG: dict[str, Tuple[str, str, str]] = {
+    "Share of Particles (%)": (
+        "Share of Particles (%)",
+        "Share of Particles (%)",
+        "percent",
+    ),
+    "Total Particles (n)": (
+        "Total Particles in Class",
+        "Total Particles (n)",
+        "int",
+    ),
+    "Cluster Count (n)": (
+        "Cluster Count",
+        "Cluster Count (n)",
+        "int",
+    ),
+    # Direct DataFrame column aliases accepted gracefully
+    "Total Particles in Class": (
+        "Total Particles in Class",
+        "Total Particles (n)",
+        "int",
+    ),
+    "Cluster Count": (
+        "Cluster Count",
+        "Cluster Count (n)",
+        "int",
+    ),
+}
+
+
+def plot_cluster_size_distribution(
+    dist_df: pd.DataFrame,
+    y_metric: str = "Share of Particles (%)",
+    title: str = "Cluster Size ($N_{\\mathrm{agg}}$) Distribution",
+    bar_color: str = "#8e6bbf",
+    dpi: int = 130,
+    show_cluster_count_hint: bool = True,
+) -> Tuple[plt.Figure, plt.Axes]:
+    """
+    Render a publication-grade bar chart of the cluster size (N_agg) distribution.
+
+    Automatically scales figure width, x-tick rotation, and top bar annotations
+    so multi-scale extended and custom-step distributions with 10–25+ bars remain
+    crisp and free of overlapping labels.
+
+    Args:
+        dist_df: Output DataFrame from ``analyzer.build_cluster_size_distribution``.
+        y_metric: One of ``"Share of Particles (%)"``, ``"Total Particles (n)"``,
+            or ``"Cluster Count (n)"`` (or the underlying column name).
+        title: Chart title displayed above the axes.
+        bar_color: Hex/color string for the bars.
+        dpi: Figure resolution passed to ``plt.subplots``.
+        show_cluster_count_hint: Whether to show ``(k cl.)`` beneath the primary
+            value label when bar count is <= 10 and metric is not Cluster Count.
+
+    Returns:
+        Tuple[plt.Figure, plt.Axes]: The generated Matplotlib figure and axes.
+    """
+    if y_metric not in CLUSTER_SIZE_METRIC_CONFIG:
+        raise ValueError(
+            f"Unsupported y_metric={y_metric!r}; expected one of "
+            f"{list(CLUSTER_SIZE_METRIC_CONFIG.keys())}."
+        )
+
+    col_name, ylabel, fmt_kind = CLUSTER_SIZE_METRIC_CONFIG[y_metric]
+    n_bars = len(dist_df) if isinstance(dist_df, pd.DataFrame) else 0
+
+    if n_bars <= 6:
+        figsize = (7.2, 3.6)
+    elif n_bars <= 12:
+        figsize = (min(max(7.2, 0.72 * n_bars + 2.0), 12.0), 4.0)
+    else:
+        figsize = (min(max(9.0, 0.65 * n_bars + 2.0), 15.5), 4.4)
+
+    fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
+
+    if (
+        not isinstance(dist_df, pd.DataFrame)
+        or dist_df.empty
+        or "Cluster Class" not in dist_df.columns
+        or col_name not in dist_df.columns
+    ):
+        ax.text(
+            0.5,
+            0.5,
+            "No clusters are available to plot.",
+            ha="center",
+            va="center",
+            transform=ax.transAxes,
+            fontsize=11,
+            color="#555555",
+            style="italic",
+        )
+        ax.set_title(title, fontsize=12, weight="bold", pad=10)
+        ax.set_xlabel("Aggregation Size Class ($N_{\\mathrm{agg}}$, particles/cluster)", fontsize=10)
+        ax.set_ylabel(ylabel, fontsize=10)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        fig.tight_layout()
+        return fig, ax
+
+    labels = dist_df["Cluster Class"].astype(str).tolist()
+    values = pd.to_numeric(dist_df[col_name], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    x_pos = np.arange(n_bars, dtype=float)
+
+    bars = ax.bar(
+        x_pos,
+        values,
+        color=bar_color,
+        edgecolor="#5e4388",
+        linewidth=0.7,
+        alpha=0.92,
+        width=0.72,
+    )
+
+    ax.set_axisbelow(True)
+    ax.yaxis.grid(True, linestyle="--", alpha=0.35, color="#888888")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    ax.set_xticks(x_pos)
+    if n_bars <= 5:
+        rot, x_fs = 22.0, 8.5
+    elif n_bars == 6:
+        rot, x_fs = 28.0, 8.0
+    elif n_bars <= 12:
+        rot, x_fs = 36.0, 7.8
+    else:
+        rot = 45.0
+        x_fs = max(6.2, 7.8 - 0.08 * (n_bars - 12))
+
+    ax.set_xticklabels(
+        labels,
+        rotation=rot,
+        ha="right",
+        rotation_mode="anchor",
+        fontsize=x_fs,
+    )
+    ax.tick_params(axis="y", labelsize=9)
+    ax.set_xlabel(
+        "Aggregation Size Class ($N_{\\mathrm{agg}}$, particles/cluster)",
+        fontsize=10,
+    )
+    ax.set_ylabel(ylabel, fontsize=10)
+    ax.set_title(title, fontsize=12, weight="bold", pad=10)
+
+    y_max = float(np.max(values)) if values.size > 0 else 0.0
+    show_hint = (
+        bool(show_cluster_count_hint)
+        and n_bars <= 10
+        and col_name != "Cluster Count"
+        and "Cluster Count" in dist_df.columns
+    )
+    if y_max <= 0.0:
+        ax.set_ylim(0.0, 1.0)
+    elif show_hint:
+        ax.set_ylim(0.0, y_max * 1.25)
+    else:
+        ax.set_ylim(0.0, y_max * (1.28 if n_bars > 16 else 1.18))
+
+    cluster_counts = (
+        pd.to_numeric(dist_df["Cluster Count"], errors="coerce")
+        .fillna(0)
+        .astype(int)
+        .tolist()
+        if "Cluster Count" in dist_df.columns
+        else [0] * n_bars
+    )
+    val_fs = 8.2 if n_bars <= 10 else max(6.4, 7.8 - 0.06 * (n_bars - 10))
+    hint_fs = max(6.0, val_fs - 1.4)
+
+    for idx, (rect, val) in enumerate(zip(bars, values)):
+        if val <= 0.0:
+            continue
+        if fmt_kind == "percent":
+            primary_text = f"{val:.2f}%" if val < 0.1 else f"{val:.1f}%"
+        else:
+            primary_text = f"{int(round(val)):,}"
+
+        x_center = rect.get_x() + rect.get_width() / 2.0
+        y_top = rect.get_height()
+
+        if show_hint:
+            k_cl = cluster_counts[idx]
+            ax.annotate(
+                primary_text,
+                xy=(x_center, y_top),
+                xytext=(0, 10),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                fontsize=val_fs,
+                fontweight="semibold",
+                color="#222222",
+            )
+            ax.annotate(
+                f"({k_cl} cl.)",
+                xy=(x_center, y_top),
+                xytext=(0, 2),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                fontsize=hint_fs,
+                color="#5c5c5c",
+            )
+        else:
+            ax.annotate(
+                primary_text,
+                xy=(x_center, y_top),
+                xytext=(0, 3),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                rotation=90 if n_bars > 16 else 0,
+                fontsize=val_fs,
+                fontweight="semibold",
+                color="#222222",
+            )
+
+    fig.tight_layout()
+    return fig, ax
+
+
 #: Publication-ready column order of the adsorbed-globule table. Internal bookkeeping
 #: flags (``in_bubble``, ``is_partial_in_bubble``, ``area_px``, …) are deliberately
 #: never exported — full raw particle data lives in 🔬 Metrics / 💾 Reproducibility.

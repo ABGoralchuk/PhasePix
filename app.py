@@ -297,6 +297,7 @@ from analyzer import (
     prepare_cellpose_training_package,
     compute_interfacial_adsorption_metrics,
     compute_matrix_coalescence_metrics,
+    build_cluster_size_distribution,
     CONTACT_ANGLE_MODE_INDIVIDUAL,
 )
 from visualizer import (
@@ -305,6 +306,7 @@ from visualizer import (
     compute_phase_histogram_table,
     compute_histogram_plot_table,
     build_coordination_plot_table,
+    plot_cluster_size_distribution,
     clean_adsorbed_globule_table,
     PALETTE_COLORS,
     apply_footer_dimming,
@@ -3971,13 +3973,13 @@ st.set_page_config(
 )
 
 
-# ---------------- BUILD IDENTITY (v2.0.2) ----------------
+# ---------------- BUILD IDENTITY (v2.0.3) ----------------
 # One source of truth for the sidebar build badge *and* the exported session manifest,
 # so a manuscript can always be traced back to the exact PhasePix build that produced
 # its numbers (together with the source-image SHA-256 recorded in Tab 4).
-PHASEPIX_BUILD_VERSION = "v2.0.2"
-PHASEPIX_BUILD_DATE = "2026.11.11"
-PHASEPIX_BUILD_TITLE = "PhasePix 2.0.2 — Zero-Touch Auto-Update & Preset Protection"
+PHASEPIX_BUILD_VERSION = "v2.0.3"
+PHASEPIX_BUILD_DATE = "2026.12.08"
+PHASEPIX_BUILD_TITLE = "PhasePix 2.0.3 — Extended Large-Floc (N ≥ 10) Cluster Distribution"
 
 
 # =============================================================================
@@ -14013,7 +14015,7 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                     "(Emulsion / Whipped Emulsion mode)."
                 )
 
-            net_col, stats_col, nagg_col = st.columns([1.15, 0.95, 0.95])
+            net_col, stats_col = st.columns([1.15, 0.95])
             with net_col:
                 st.markdown("#### 🕸️ Coalescence Network Map")
                 st.caption(
@@ -14110,64 +14112,191 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                         "table"
                     )
 
-            with nagg_col:
-                st.markdown("#### 📊 Cluster Size (N_agg) Distribution")
-                if cluster_size_dist_df.empty:
-                    st.info("No clusters are available for an aggregation-size distribution.")
-                else:
-                    fig_nagg, ax_nagg = plt.subplots(figsize=(6, 3.4), dpi=130)
-                    ax_nagg.bar(
-                        cluster_size_dist_df["Cluster Class"],
-                        cluster_size_dist_df["Share of Particles (%)"],
-                        color="#8e6bbf",
+            st.markdown("#### 📊 Cluster Size (N_agg) Distribution")
+            # Reconstruct exact per-component aggregation sizes (monomers N=1 +
+            # multi-particle clusters N>=2) so interactive re-binning does not
+            # re-run the contact-graph analysis.
+            _n_monomers = 0
+            if not particles_coal_df.empty:
+                if "cluster_size" in particles_coal_df.columns:
+                    _n_monomers = int(
+                        (
+                            pd.to_numeric(
+                                particles_coal_df["cluster_size"], errors="coerce"
+                            )
+                            == 1
+                        ).sum()
                     )
-                    ax_nagg.set_ylabel("Share of Particles (%)")
-                    ax_nagg.set_title("Cluster Size (N_agg) Distribution")
-                    ax_nagg.tick_params(axis="x", labelrotation=28, labelsize=6)
-                    fig_nagg.tight_layout()
-                    st.pyplot(fig_nagg, use_container_width=True)
-                    buf_nagg = io.BytesIO()
-                    fig_nagg.savefig(buf_nagg, format="png", dpi=300, bbox_inches="tight")
-                    plt.close(fig_nagg)
+                elif "coordination_number" in particles_coal_df.columns:
+                    _n_monomers = int(
+                        (
+                            pd.to_numeric(
+                                particles_coal_df["coordination_number"], errors="coerce"
+                            )
+                            == 0
+                        ).sum()
+                    )
+            _multi_sizes: list[int] = []
+            if (
+                not clusters_df.empty
+                and "Particles in Cluster (N_agg)" in clusters_df.columns
+            ):
+                _multi_sizes = [
+                    int(val)
+                    for val in pd.to_numeric(
+                        clusters_df["Particles in Cluster (N_agg)"], errors="coerce"
+                    ).dropna()
+                    if int(val) >= 2
+                ]
+            _component_sizes: list[int] = ([1] * _n_monomers) + _multi_sizes
+            _max_n_agg = max(_component_sizes) if _component_sizes else 0
 
-                    col_nagg_png, col_nagg_csv = st.columns(2)
-                    with col_nagg_png:
-                        st.download_button(
-                            "📥 Download Cluster Size Plot (PNG)",
-                            data=buf_nagg.getvalue(),
-                            file_name=f"Cluster_Size_Distribution_{clean_stem}.png",
-                            mime="image/png",
-                            use_container_width=True,
-                            key=f"dl_nagg_png_{clean_stem}",
-                        )
-                    with col_nagg_csv:
-                        st.download_button(
-                            "📥 Download Cluster Size Plot Data (CSV)",
-                            data=cluster_size_dist_df.to_csv(index=False).encode("utf-8"),
-                            file_name=f"Cluster_Size_Plot_Data_{clean_stem}.csv",
-                            mime="text/csv",
-                            use_container_width=True,
-                            disabled=cluster_size_dist_df.empty,
-                            key=f"dl_nagg_plot_data_{clean_stem}",
-                            help=(
-                                "Exact bar-chart series behind this figure (aggregation "
-                                "class, cluster count, particles per class and share of "
-                                "particles %) — ready to re-plot in Excel, Origin or "
-                                "GraphPad Prism."
-                            ),
-                        )
-                    st.caption(
-                        f"{int(cluster_size_dist_df['Cluster Count'].sum())} clusters · "
-                        f"{int(cluster_size_dist_df['Total Particles in Class'].sum())} "
-                        "particles in the network · this is exactly the "
-                        "`📥 Download Cluster Size Plot Data (CSV)` table"
+            if not _component_sizes:
+                st.info("No clusters are available for an aggregation-size distribution.")
+            else:
+                _nagg_mode_tag = "clsm" if is_clsm_mode else "std"
+                _binning_label_map = {
+                    "🔬 Extended Flocs (10–19, 20–49, 50–99, 100+)": "extended",
+                    "📏 Custom Step for N ≥ 10 (ΔN)": "custom_step",
+                    "📦 Compact (5 Classes: 1, 2, 3, 4–9, ≥10)": "compact",
+                }
+                _binning_labels = list(_binning_label_map.keys())
+                _default_bin_idx = 0 if is_clsm_mode else 2
+
+                ctrl_mode_col, ctrl_metric_col = st.columns([1.25, 1.35])
+                with ctrl_mode_col:
+                    _selected_bin_label = st.selectbox(
+                        "Binning Mode",
+                        options=_binning_labels,
+                        index=_default_bin_idx,
+                        key=f"nagg_binning_mode_{_nagg_mode_tag}",
+                        help=(
+                            "Extended Flocs splits large N ≥ 10 agglomerates into "
+                            "multi-scale intervals (10–19, 20–49, 50–99, …). Custom Step "
+                            "bins N ≥ 10 uniformly by ΔN. Compact keeps the 5 summary classes."
+                        ),
                     )
-                    with st.expander("📊 View Exact Cluster Size Table", expanded=False):
-                        st.dataframe(
-                            cluster_size_dist_df,
-                            use_container_width=True,
-                            hide_index=True,
+                with ctrl_metric_col:
+                    _selected_y_metric = st.radio(
+                        "Y-Axis Metric",
+                        options=[
+                            "Share of Particles (%)",
+                            "Total Particles (n)",
+                            "Cluster Count (n)",
+                        ],
+                        index=0,
+                        horizontal=True,
+                        key=f"nagg_y_metric_{_nagg_mode_tag}",
+                    )
+
+                _selected_bin_mode = _binning_label_map[_selected_bin_label]
+                _custom_step_val = 10
+                _custom_cutoff_val: Optional[int] = None
+
+                if _selected_bin_mode == "custom_step":
+                    step_col, cutoff_col = st.columns([1.25, 1.0])
+                    with step_col:
+                        _custom_step_val = int(
+                            st.select_slider(
+                                "Step ΔN (for N ≥ 10)",
+                                options=[5, 10, 20, 25, 50],
+                                value=10,
+                                key=f"nagg_custom_step_{_nagg_mode_tag}",
+                            )
                         )
+                    with cutoff_col:
+                        _cutoff_raw = int(
+                            st.number_input(
+                                f"Upper Cutoff (N_max; 0 = Auto → {_max_n_agg})",
+                                min_value=0,
+                                max_value=max(10000, _max_n_agg * 2),
+                                value=0,
+                                step=10,
+                                key=f"nagg_custom_cutoff_{_nagg_mode_tag}",
+                                help=(
+                                    "Set 0 for Auto (all clusters shown without truncation). "
+                                    "A positive N_max groups clusters with N ≥ N_max into a "
+                                    "single overflow bar."
+                                ),
+                            )
+                        )
+                        _custom_cutoff_val = _cutoff_raw if _cutoff_raw > 0 else None
+
+                cluster_size_dist_df = build_cluster_size_distribution(
+                    _component_sizes,
+                    binning_mode=_selected_bin_mode,
+                    custom_step=_custom_step_val,
+                    max_cutoff=_custom_cutoff_val,
+                )
+
+                if _selected_bin_mode == "extended":
+                    _nagg_title = "Cluster Size ($N_{\\mathrm{agg}}$) Distribution — Extended Flocs"
+                    _mode_caption = "Extended Flocs"
+                elif _selected_bin_mode == "custom_step":
+                    _cutoff_note = (
+                        f", cutoff ≥ {max(_custom_cutoff_val, 10)}"
+                        if _custom_cutoff_val is not None and _custom_cutoff_val < _max_n_agg
+                        else ""
+                    )
+                    _nagg_title = (
+                        f"Cluster Size ($N_{{\\mathrm{{agg}}}}$) Distribution — "
+                        f"Step ΔN = {_custom_step_val} (N ≥ 10{_cutoff_note})"
+                    )
+                    _mode_caption = f"Custom Step ΔN = {_custom_step_val}{_cutoff_note}"
+                else:
+                    _nagg_title = "Cluster Size ($N_{\\mathrm{agg}}$) Distribution — Compact (5 Classes)"
+                    _mode_caption = "Compact (5 Classes)"
+
+                fig_nagg, _ax_nagg = plot_cluster_size_distribution(
+                    cluster_size_dist_df,
+                    y_metric=_selected_y_metric,
+                    title=_nagg_title,
+                    dpi=130,
+                )
+                st.pyplot(fig_nagg, use_container_width=True)
+                buf_nagg = io.BytesIO()
+                fig_nagg.savefig(buf_nagg, format="png", dpi=300, bbox_inches="tight")
+                plt.close(fig_nagg)
+
+                col_nagg_png, col_nagg_csv = st.columns(2)
+                with col_nagg_png:
+                    st.download_button(
+                        "📥 Download Cluster Size Plot (PNG)",
+                        data=buf_nagg.getvalue(),
+                        file_name=f"Cluster_Size_Distribution_{clean_stem}.png",
+                        mime="image/png",
+                        use_container_width=True,
+                        key=f"dl_nagg_png_{clean_stem}",
+                    )
+                with col_nagg_csv:
+                    st.download_button(
+                        "📥 Download Cluster Size Plot Data (CSV)",
+                        data=cluster_size_dist_df.to_csv(index=False).encode("utf-8"),
+                        file_name=f"Cluster_Size_Plot_Data_{clean_stem}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        disabled=cluster_size_dist_df.empty,
+                        key=f"dl_nagg_plot_data_{clean_stem}",
+                        help=(
+                            "Exact bar-chart series behind this figure (aggregation "
+                            "class, cluster count, particles per class and share of "
+                            "particles %) — ready to re-plot in Excel, Origin or "
+                            "GraphPad Prism."
+                        ),
+                    )
+                st.caption(
+                    f"{int(cluster_size_dist_df['Cluster Count'].sum())} clusters · "
+                    f"{int(cluster_size_dist_df['Total Particles in Class'].sum())} "
+                    f"particles in the network · max N_agg = {_max_n_agg} · "
+                    f"mode: {_mode_caption} · this is exactly the "
+                    "`📥 Download Cluster Size Plot Data (CSV)` table"
+                )
+                with st.expander("📊 View Exact Cluster Size Table", expanded=False):
+                    st.dataframe(
+                        cluster_size_dist_df,
+                        use_container_width=True,
+                        hide_index=True,
+                    )
 
             # ── 🔬 Per-cluster aggregation table (v2.0.0) ─────────────────────
             st.markdown(
