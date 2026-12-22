@@ -3348,6 +3348,7 @@ def predict_interactive_box_mask(
     cellpose_model=None,
     invert_brightfield: bool = False,
     sam_model_type: str = "vit_b",
+    preserve_vertices: bool = False,
 ) -> np.ndarray:
     """
     Instant interactive segmentation of an object drawn with a bounding box.
@@ -3473,6 +3474,16 @@ def predict_interactive_box_mask(
                 multimask_output=True,
             )
 
+            min_ratio = 0.08 if preserve_vertices else 0.30
+            max_ratio = 0.94 if preserve_vertices else 0.88
+            c_y0, c_y1 = max(0, cy_i - 2), min(h, cy_i + 3)
+            c_x0, c_x1 = max(0, cx_i - 2), min(w, cx_i + 3)
+
+            def _hits_center(m_arr: np.ndarray) -> bool:
+                if preserve_vertices:
+                    return bool(np.any(m_arr[c_y0:c_y1, c_x0:c_x1]))
+                return bool(m_arr[cy_i, cx_i])
+
             best_mask = None
             best_score = -1.0
             for i in range(len(masks)):
@@ -3483,9 +3494,9 @@ def predict_interactive_box_mask(
                 cand = np.zeros((h, w), dtype=bool)
                 cand[reg_y0:reg_y1, reg_x0:reg_x1] = local
                 ratio = float(np.count_nonzero(cand)) / box_area
-                if ratio < 0.30 or ratio > 0.88:
+                if ratio < min_ratio or ratio > max_ratio:
                     continue
-                if not bool(cand[cy_i, cx_i]):
+                if not _hits_center(cand):
                     continue
                 if _is_box_like_mask(cand, corners):
                     continue
@@ -3497,20 +3508,33 @@ def predict_interactive_box_mask(
                     best_mask = cand
 
             if best_mask is not None:
-                # Fill internal holes (bright fat droplets) and cut thin necks
+                # Fill internal holes (bright fat droplets). When preserving
+                # sharp polygon/triangle vertices, avoid elliptical morph opening.
                 filled = ndi.binary_fill_holes(best_mask)
-                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-                opened = (
-                    cv2.morphologyEx(filled.astype(np.uint8), cv2.MORPH_OPEN, kernel) > 0
-                )
+                if preserve_vertices:
+                    cc_lbls = cv2.connectedComponents(filled.astype(np.uint8), connectivity=4)[1]
+                    center_patch = cc_lbls[c_y0:c_y1, c_x0:c_x1]
+                    nz_c = center_patch[center_patch > 0]
+                    if nz_c.size:
+                        keep_lbl = int(np.bincount(nz_c).argmax())
+                        opened = cc_lbls == keep_lbl
+                    else:
+                        opened = filled
+                else:
+                    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+                    opened = (
+                        cv2.morphologyEx(filled.astype(np.uint8), cv2.MORPH_OPEN, kernel) > 0
+                    )
                 clipped = np.zeros((h, w), dtype=bool)
                 clipped[y1:y2, x1:x2] = opened[y1:y2, x1:x2]
                 area = float(np.count_nonzero(clipped))
                 ratio = area / box_area
+                post_min_ratio = 0.08 if preserve_vertices else 0.25
+                post_max_ratio = 0.94 if preserve_vertices else 0.92
                 if (
                     int(area) > 15
-                    and bool(clipped[cy_i, cx_i])
-                    and 0.25 <= ratio <= 0.92
+                    and _hits_center(clipped)
+                    and post_min_ratio <= ratio <= post_max_ratio
                     and not _is_box_like_mask(clipped, corners)
                 ):
                     return clipped.astype(np.uint8)
@@ -3528,19 +3552,65 @@ def predict_interactive_box_mask(
     roi = image_2d[ry1:ry2, rx1:rx2]
 
     if roi.size > 0:
+        if preserve_vertices:
+            try:
+                roi_u8 = roi.astype(np.uint8, copy=False)
+                bg_s = float(max(15, min(roi_u8.shape[:2]) // 3))
+                roi_bg = cv2.GaussianBlur(roi_u8.astype(np.float32), (0, 0), sigmaX=bg_s, sigmaY=bg_s)
+                roi_ref = float(np.clip(np.median(roi_bg), 120.0, 195.0))
+                roi_flat = np.clip(
+                    roi_u8.astype(np.float32) / np.maximum(roi_bg, 1.0) * roi_ref, 0.0, 255.0
+                ).astype(np.uint8)
+                roi_med = cv2.medianBlur(roi_flat, 3)
+                blk = int(np.clip(round(max(min(bw, bh), 24.0) * 0.75), 15, 51))
+                if blk % 2 == 0:
+                    blk += 1
+                adapt_r = cv2.adaptiveThreshold(
+                    roi_med, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, blk, 7.0
+                )
+                bh_k = int(np.clip(round(max(min(bw, bh), 18.0) * 0.35), 9, 21))
+                if bh_k % 2 == 0:
+                    bh_k += 1
+                bh_r = cv2.morphologyEx(
+                    roi_med, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bh_k, bh_k))
+                )
+                rim_r = cv2.bitwise_or(adapt_r, ((bh_r >= 10).astype(np.uint8)) * 255)
+                bright_cc = cv2.connectedComponents(cv2.bitwise_not(rim_r), connectivity=4)[1]
+                cy_loc = int(np.clip(round(cy_box) - ry1, 0, roi.shape[0] - 1))
+                cx_loc = int(np.clip(round(cx_box) - rx1, 0, roi.shape[1] - 1))
+                c_patch = bright_cc[max(0, cy_loc - 2) : cy_loc + 3, max(0, cx_loc - 2) : cx_loc + 3]
+                nz_p = c_patch[c_patch > 0]
+                if nz_p.size:
+                    hit_lbl = int(np.bincount(nz_p).argmax())
+                    comp_full = np.zeros((h, w), dtype=bool)
+                    comp_full[ry1:ry2, rx1:rx2] = ndi.binary_fill_holes(bright_cc == hit_lbl)
+                    clipped_rim = np.zeros((h, w), dtype=bool)
+                    clipped_rim[y1:y2, x1:x2] = comp_full[y1:y2, x1:x2]
+                    rim_ratio = float(np.count_nonzero(clipped_rim)) / box_area
+                    if (
+                        0.06 <= rim_ratio <= 0.94
+                        and int(np.count_nonzero(clipped_rim)) > 15
+                        and not _is_box_like_mask(clipped_rim, corners)
+                    ):
+                        return clipped_rim.astype(np.uint8)
+            except Exception:
+                pass
+
         base_mask = None
         roi_clahe = apply_clahe(roi)
         roi_inv = np.clip(255 - roi_clahe, 0, 255).astype(np.uint8)
         cy_roi = int(np.clip(round(cy_box) - ry1, 0, roi.shape[0] - 1))
         cx_roi = int(np.clip(round(cx_box) - rx1, 0, roi.shape[1] - 1))
         diameter = float(max(min(bw, bh) * 0.85, 8.0))
+        fb_min_ratio = 0.08 if preserve_vertices else 0.30
+        fb_max_ratio = 0.94 if preserve_vertices else 0.88
 
         try:
             if cellpose_model is None:
                 cellpose_model = get_cellpose_model()
             # Brightfield droplets: only the inverted polarity is meaningful, so skip
             # the wrong polarity entirely (halves inference time in Light mode).
-            test_images = [roi_inv] if invert_brightfield else [roi_clahe, roi_inv]
+            test_images = [roi_inv] if (invert_brightfield or preserve_vertices) else [roi_clahe, roi_inv]
             for test_img in test_images:
                 m_res = run_inference(
                     model=cellpose_model,
@@ -3569,13 +3639,22 @@ def predict_interactive_box_mask(
                 cand = (m_res == lbl).astype(np.uint8)
                 hint_layer[ry1:ry2, rx1:rx2] |= cand
                 ratio = float(np.count_nonzero(cand)) / box_area
-                if base_mask is None and 0.30 <= ratio <= 0.88:
+                if base_mask is None and fb_min_ratio <= ratio <= fb_max_ratio:
                     base_mask = np.zeros((h, w), dtype=bool)
                     base_mask[ry1:ry2, rx1:rx2] = cand.astype(bool)
         except Exception as exc:
             logger.warning(
                 "Cellpose box segmentation failed, using rim snapping only: %s", exc
             )
+
+        if preserve_vertices:
+            if base_mask is not None and int(np.count_nonzero(base_mask)) > 15:
+                clipped_base = np.zeros((h, w), dtype=bool)
+                clipped_base[y1:y2, x1:x2] = base_mask[y1:y2, x1:x2]
+                if int(np.count_nonzero(clipped_base)) > 15:
+                    return clipped_base.astype(np.uint8)
+                return base_mask.astype(np.uint8)
+            return out_mask
 
         edge_hint = _build_edge_hint(hint_layer)
         rim_mask = _radial_rim_mask(image_2d, (x1, y1, x2, y2), edge_hint=edge_hint)
@@ -3588,6 +3667,550 @@ def predict_interactive_box_mask(
             return base_mask.astype(np.uint8)
 
     return out_mask
+
+
+def _fill_label_holes_fast(labels: np.ndarray) -> np.ndarray:
+    """
+    Fill enclosed interior holes and absorb tiny inner core islands via tight slices.
+
+    Operates strictly inside ``scipy.ndimage.find_objects`` bounding boxes (never
+    scanning the full image per label), turning hollow brightfield microlens rings
+    into solid discs while preserving surrounding droplets.
+    """
+    if not isinstance(labels, np.ndarray) or labels.size == 0:
+        return labels
+    squeezed = labels.ndim == 3
+    lbl_2d = labels.squeeze() if squeezed else labels
+    if lbl_2d.ndim != 2:
+        return labels
+
+    out = np.asarray(lbl_2d, dtype=np.int32).copy()
+    max_lbl = int(out.max())
+    if max_lbl <= 0:
+        return out.reshape(labels.shape) if squeezed else out
+
+    areas = np.bincount(out.ravel(), minlength=max_lbl + 1)
+    slices = ndi.find_objects(out)
+    candidates: list[Tuple[int, int, Tuple[slice, slice]]] = []
+    for pid, sl in enumerate(slices, start=1):
+        if sl is None or areas[pid] <= 0:
+            continue
+        bh = sl[0].stop - sl[0].start
+        bw = sl[1].stop - sl[1].start
+        if bh >= 3 and bw >= 3:
+            candidates.append((int(bh * bw), int(pid), sl))
+
+    # Process larger enclosing rings before tiny inner white-core islands
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    for _bbox_area, pid, sl in candidates:
+        if areas[pid] <= 0:
+            continue
+        crop = out[sl]
+        sub = crop == pid
+        raw_cnt = int(np.count_nonzero(sub))
+        if raw_cnt <= 0:
+            continue
+        filled = ndi.binary_fill_holes(sub)
+        filled_area = int(np.count_nonzero(filled))
+        if filled_area <= raw_cnt:
+            continue
+
+        hole = filled & (~sub)
+        absorb = hole & (crop == 0)
+        foreign = crop[hole]
+        foreign = foreign[foreign > 0]
+        if foreign.size > 0:
+            f_ids, f_counts = np.unique(foreign, return_counts=True)
+            for cid, in_cnt in zip(f_ids, f_counts):
+                cid_i = int(cid)
+                cid_total = int(areas[cid_i])
+                if (
+                    cid_total > 0
+                    and float(cid_total) < 0.55 * float(filled_area)
+                    and (float(in_cnt) / float(cid_total)) >= 0.85
+                ):
+                    absorb |= crop == cid_i
+                    if (
+                        int(in_cnt) < cid_total
+                        and 0 < cid_i <= len(slices)
+                        and slices[cid_i - 1] is not None
+                    ):
+                        c_sl = slices[cid_i - 1]
+                        out[c_sl][out[c_sl] == cid_i] = pid
+                    areas[cid_i] = 0
+
+        if np.any(absorb):
+            crop[absorb] = pid
+            areas[pid] = int(np.count_nonzero(crop == pid))
+
+    unique_labels = np.unique(out)
+    unique_labels = unique_labels[unique_labels > 0]
+    if unique_labels.size == 0:
+        res = np.zeros(out.shape, dtype=np.int32)
+        return res.reshape(labels.shape) if squeezed else res
+    lut = np.zeros(int(unique_labels.max()) + 1, dtype=np.int32)
+    lut[unique_labels] = np.arange(1, unique_labels.size + 1, dtype=np.int32)
+    res = lut[out]
+    return res.reshape(labels.shape) if squeezed else res
+
+
+def segment_self_shaping_hybrid(
+    image: np.ndarray,
+    base_diameter_px: float,
+    model_name: str = "cyto2",
+    custom_model_path: Optional[str] = None,
+    flow_threshold: float = 0.7,
+    cellprob_threshold: float = -1.0,
+    enable_clahe: bool = False,
+) -> np.ndarray:
+    """
+    Hybrid vertex-preserving segmentation for Self-Shaping Emulsion micrographs.
+
+    Combines two complementary streams:
+      * Stream A (OpenCV Dark-Rim Geometric Extractor): flattens brightfield
+        illumination, extracts the dark refractive rim network via noise-adaptive
+        thresholding + morphological black-hat, rejects background and concave
+        inter-droplet gaps by raw convexity (``solidity >= 0.80``) and 2 px
+        outer-rim contrast, and preserves sharp polygon vertices and rod tips
+        without crystal smoothing or Fourier regularization.
+      * Stream B (Cellpose Rescue): runs inverted-brightfield Cellpose
+        (``allow_downscale=True``) to cleanly separate tightly packed small and
+        medium spheres whose rims merge in Stream A.
+
+    Priority fusion places verified faceted/elongated/large Stream A masks
+    (``area >= 100`` px and ``solidity >= 0.84``) first, rescues unoccupied regions
+    with Stream B, adds remaining small Stream A components plus isolated
+    4–12 px micro-droplets, and re-indexes labels contiguously ``1..N``.
+
+    Args:
+        image: Input 2D or multi-channel micrograph.
+        base_diameter_px: Expected target droplet diameter in pixels.
+        model_name: Cellpose model name (``"cyto2"``, ``"cyto3"``, ``"nuclei"``).
+        custom_model_path: Optional custom Cellpose weights path.
+        flow_threshold: Cellpose flow error threshold.
+        cellprob_threshold: Cellpose cell probability threshold.
+        enable_clahe: Whether to apply CLAHE inside Stream B Cellpose inference.
+
+    Returns:
+        np.ndarray: 2D ``np.int32`` label mask (``0`` = background, ``1..N`` = objects).
+    """
+    img_raw = to_grayscale_2d(image)
+    if img_raw.size == 0 or img_raw.shape[0] == 0 or img_raw.shape[1] == 0:
+        return np.zeros(img_raw.shape[:2], dtype=np.int32)
+
+    if img_raw.dtype != np.uint8:
+        img_f = img_raw.astype(np.float32)
+        vmin = float(img_f.min())
+        vmax = float(img_f.max())
+        img_2d = np.clip(
+            (img_f - vmin) / max(vmax - vmin, 1e-6) * 255.0, 0.0, 255.0
+        ).astype(np.uint8)
+    else:
+        img_2d = img_raw
+
+    h, w = img_2d.shape[:2]
+    image_area = float(h * w)
+
+    # 1. Stream A — Illumination flattening + vertex-preserving dark-rim extraction
+    sigma = float(max(25, min(h, w) // 20))
+    bg = cv2.GaussianBlur(img_2d.astype(np.float32), (0, 0), sigmaX=sigma, sigmaY=sigma)
+    ref_level = float(np.clip(np.median(bg), 130.0, 195.0))
+    flat = np.clip(
+        img_2d.astype(np.float32) / np.maximum(bg, 1.0) * ref_level,
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+
+    # Use 3x3 median ONLY for rim thresholding: suppresses 1-px shot noise while
+    # preserving straight polygon edges and sharp corners.
+    flat_med = cv2.medianBlur(flat, 3)
+
+    resid = flat.astype(np.float32) - cv2.GaussianBlur(
+        flat.astype(np.float32), (5, 5), 1.0
+    )
+    noise_sigma = max(2.5, float(np.median(np.abs(resid))) * 1.4826)
+    q25, q75 = np.percentile(flat_med, [25.0, 75.0])
+    iqr = float(q75 - q25)
+
+    block_size = int(np.clip(round(max(float(base_diameter_px), 24.0) * 0.85), 25, 61))
+    if block_size % 2 == 0:
+        block_size += 1
+    c_offset = float(np.clip(max(7.0, 2.2 * noise_sigma, 0.22 * iqr), 7.0, 28.0))
+    adapt_rim = cv2.adaptiveThreshold(
+        flat_med,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV,
+        block_size,
+        c_offset,
+    )
+
+    bh_k = int(np.clip(round(max(float(base_diameter_px), 18.0) * 0.45), 11, 25))
+    if bh_k % 2 == 0:
+        bh_k += 1
+    bh_se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bh_k, bh_k))
+    bh = cv2.morphologyEx(flat_med, cv2.MORPH_BLACKHAT, bh_se)
+    bh_thr = float(np.clip(max(10.0, 2.5 * noise_sigma, 0.28 * iqr), 10.0, 34.0))
+
+    rim_net = cv2.bitwise_or(adapt_rim, ((bh >= bh_thr).astype(np.uint8)) * 255)
+    rim_net = cv2.morphologyEx(
+        rim_net,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+    )
+    # Seal dark rims that stop 1-2 px shy of image borders onto edge pixels so
+    # border-touching rods and droplets stay separated from outer background.
+    if h >= 4 and w >= 4:
+        rim_net[0, :] |= rim_net[1, :] | rim_net[2, :]
+        rim_net[-1, :] |= rim_net[-2, :] | rim_net[-3, :]
+        rim_net[:, 0] |= rim_net[:, 1] | rim_net[:, 2]
+        rim_net[:, -1] |= rim_net[:, -2] | rim_net[:, -3]
+
+    bright_regions = cv2.bitwise_not(rim_net)
+    num_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(
+        bright_regions, connectivity=4
+    )
+
+    # Filter outer/giant background components BEFORE fast hole-filling.
+    # Border-touching droplets/rods are intentionally preserved.
+    keep_cc_lut = np.zeros(num_cc, dtype=np.int32)
+    for lbl_idx in range(1, num_cc):
+        x, y, bw, bh_box, raw_area = (int(v) for v in cc_stats[lbl_idx])
+        if raw_area < 16 or float(raw_area) > 0.15 * image_area:
+            continue
+        if bw > 0.60 * float(w) and bh_box > 0.60 * float(h):
+            continue
+        keep_cc_lut[lbl_idx] = lbl_idx
+    cc_labels = _fill_label_holes_fast(keep_cc_lut[cc_labels])
+
+    ring_se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    contrast_min = max(6.0, 1.15 * noise_sigma)
+    stream_a_candidates: list[
+        Tuple[int, float, int, int, int, int, np.ndarray, bool, float]
+    ] = []
+
+    for lbl_idx, sl in enumerate(ndi.find_objects(cc_labels), start=1):
+        if sl is None:
+            continue
+        y, x = int(sl[0].start), int(sl[1].start)
+        bh_box = int(sl[0].stop - y)
+        bw = int(sl[1].stop - x)
+        sub_raw = (cc_labels[sl] == lbl_idx).astype(np.uint8)
+        raw_area = int(np.count_nonzero(sub_raw))
+        if raw_area < 16 or float(raw_area) > 0.15 * image_area:
+            continue
+
+        sub_pad = np.pad(sub_raw, ((1, 1), (1, 1)), mode="constant", constant_values=0)
+        cnts, _ = cv2.findContours(sub_pad, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not cnts:
+            continue
+        cnt = max(cnts, key=cv2.contourArea)
+        hull = cv2.convexHull(cnt)
+        hull_canvas = np.zeros_like(sub_pad)
+        cv2.fillPoly(hull_canvas, [hull], 1)
+        hull_px = max(int(np.count_nonzero(hull_canvas)), 1)
+
+        # Evaluate solidity and hull triangularity BEFORE rejecting concave regions so
+        # pinched / concave-sided cooling triangles (solidity 0.58-0.79) are rescued.
+        raw_solidity = float(raw_area) / float(hull_px)
+        if raw_solidity < 0.56:
+            continue
+
+        filled_pad = np.zeros_like(sub_pad)
+        cv2.drawContours(filled_pad, [cnt], -1, 1, thickness=cv2.FILLED)
+        sub_mask = filled_pad[1:-1, 1:-1] > 0
+        filled_area = int(np.count_nonzero(sub_mask))
+        if filled_area < 16 or float(filled_area) > 0.15 * image_area:
+            continue
+        solidity = min(float(filled_area) / float(hull_px), 1.0)
+
+        # 2 px outer boundary ring dark-rim contrast gate
+        py0 = max(0, y - 3)
+        py1 = min(h, y + bh_box + 3)
+        px0 = max(0, x - 3)
+        px1 = min(w, x + bw + 3)
+        m_loc = np.zeros((py1 - py0, px1 - px0), dtype=np.uint8)
+        m_loc[(y - py0) : (y - py0 + bh_box), (x - px0) : (x - px0 + bw)] = sub_mask.astype(np.uint8)
+        ring = (cv2.dilate(m_loc, ring_se) > 0) & (m_loc == 0)
+        if not np.any(ring):
+            continue
+        flat_crop = flat[py0:py1, px0:px1]
+        interior_med = float(np.median(flat_crop[m_loc > 0]))
+        ring_mean = float(flat_crop[ring].mean())
+        if (interior_med - ring_mean) < contrast_min:
+            continue
+        local_bg_median = float(np.median(flat_crop)) if flat_crop.size else ref_level
+
+        hull_area = max(float(cv2.contourArea(hull)), float(hull_px), 1.0)
+        rot_rect = cv2.minAreaRect(cnt)
+        rot_len = max(float(rot_rect[1][0]), float(rot_rect[1][1])) + 1.0
+        rot_wid = min(float(rot_rect[1][0]), float(rot_rect[1][1])) + 1.0
+        rot_ar = rot_len / max(rot_wid, 1e-6)
+        rect_fill_hull = min(hull_area / max(rot_len * rot_wid, 1e-6), 1.0)
+        rectangularity = min(float(filled_area) / max(rot_len * rot_wid, 1e-6), 1.0)
+        try:
+            tri_res = cv2.minEnclosingTriangle(hull.astype(np.float32))
+            tri_area = float(tri_res[0]) if tri_res and float(tri_res[0]) > 0 else 0.0
+        except Exception:
+            tri_area = 0.0
+        tri_fill_hull = min(hull_area / max(tri_area, 1e-6), 1.0) if tri_area > 0 else 0.0
+
+        is_concave_triangle = (
+            filled_area >= 75
+            and raw_solidity >= 0.58
+            and solidity >= 0.58
+            and tri_fill_hull >= 0.80
+            and rect_fill_hull <= 0.72
+            and interior_med >= (local_bg_median - 10.0)
+        )
+        is_thin_rod = (
+            filled_area >= 45
+            and raw_solidity >= 0.78
+            and solidity >= 0.78
+            and rot_ar >= 2.0
+            and rectangularity >= 0.65
+        )
+        is_standard = raw_solidity >= 0.80
+
+        if not (is_concave_triangle or is_thin_rod or is_standard):
+            continue
+
+        # Reject tiny irregular dark inter-droplet background pockets in Stream A
+        if (
+            filled_area < 120
+            and solidity < 0.84
+            and not is_concave_triangle
+            and not is_thin_rod
+            and interior_med < (max(local_bg_median, ref_level) - max(12.0, 2.0 * noise_sigma))
+        ):
+            continue
+
+        is_priority_rescue = bool(is_concave_triangle or is_thin_rod)
+        stream_a_candidates.append(
+            (filled_area, solidity, y, x, bh_box, bw, sub_mask, is_priority_rescue, interior_med)
+        )
+
+    # 2. Stream B — Cellpose Small / Touching Sphere Rescue
+    inv_flat = cv2.bitwise_not(flat)
+    cp_masks = np.zeros((h, w), dtype=np.int32)
+    try:
+        model = get_cellpose_model(
+            model_type=model_name, custom_model_path=custom_model_path
+        )
+        cp_masks = run_inference(
+            model=model,
+            image=inv_flat,
+            diameter=float(np.clip(base_diameter_px, 12.0, 220.0)),
+            flow_threshold=float(flow_threshold),
+            cellprob_threshold=float(cellprob_threshold),
+            enable_clahe=bool(enable_clahe),
+            allow_downscale=True,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Self-Shaping Stream B Cellpose rescue failed; continuing with Stream A only: %s",
+            exc,
+        )
+
+    # Fill hollow microlens donut rings from inverted-brightfield Cellpose BEFORE fusion
+    if isinstance(cp_masks, np.ndarray) and cp_masks.size and int(cp_masks.max()) > 0:
+        cp_masks = _fill_label_holes_fast(cp_masks)
+
+    # 3. Priority Fusion
+    fused = np.zeros((h, w), dtype=np.int32)
+    next_id = 1
+
+    # 3a. Priority Stream A: large/faceted/elongated vertex-preserved masks +
+    #     rescued concave cooling triangles (area >= 75) & thin rods (area >= 45, AR >= 2.0)
+    priority_a = [
+        cand
+        for cand in stream_a_candidates
+        if cand[7] or (cand[0] >= 100 and cand[1] >= 0.84)
+    ]
+    priority_a.sort(key=lambda item: item[0], reverse=True)
+    for filled_area, _sol, y, x, bh_box, bw, sub_mask, _rescue, _imed in priority_a:
+        fused_crop = fused[y : y + bh_box, x : x + bw]
+        overlap_px = int(np.count_nonzero(sub_mask & (fused_crop > 0)))
+        if float(overlap_px) / float(filled_area) >= 0.35:
+            continue
+        place_mask = sub_mask & (fused_crop == 0)
+        if int(np.count_nonzero(place_mask)) < 16:
+            continue
+        fused_crop[place_mask] = next_id
+        next_id += 1
+
+    # 3b. Stream B rescue for packed small/medium spheres
+    if isinstance(cp_masks, np.ndarray) and cp_masks.shape == (h, w) and cp_masks.max() > 0:
+        cp_int = cp_masks.astype(np.int32, copy=False)
+        for b_lbl, sl in enumerate(ndi.find_objects(cp_int), start=1):
+            if sl is None:
+                continue
+            b_sub = cp_int[sl] == b_lbl
+            b_area = int(np.count_nonzero(b_sub))
+            if b_area < 12 or float(b_area) > 0.20 * image_area:
+                continue
+            b_pad = np.pad(b_sub, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+            b_sub = ndi.binary_fill_holes(b_pad)[1:-1, 1:-1]
+            b_area = int(np.count_nonzero(b_sub))
+            fused_sl = fused[sl]
+            overlap_px = int(np.count_nonzero(b_sub & (fused_sl > 0)))
+            if float(overlap_px) / float(b_area) >= 0.35:
+                continue
+            place_mask = b_sub & (fused_sl == 0)
+            if int(np.count_nonzero(place_mask)) < 10:
+                continue
+            fused_sl[place_mask] = next_id
+            next_id += 1
+
+    # 3c. Remaining small Stream A droplets + isolated 4-12 px dark-spot micro-spheres
+    small_a = [
+        cand
+        for cand in stream_a_candidates
+        if (not cand[7]) and 16 <= cand[0] < 100 and cand[1] >= 0.82
+    ]
+    small_a.sort(key=lambda item: item[0], reverse=True)
+    for filled_area, _sol, y, x, bh_box, bw, sub_mask, _rescue, _imed in small_a:
+        fused_crop = fused[y : y + bh_box, x : x + bw]
+        overlap_px = int(np.count_nonzero(sub_mask & (fused_crop > 0)))
+        if float(overlap_px) / float(filled_area) >= 0.25:
+            continue
+        place_mask = sub_mask & (fused_crop == 0)
+        if int(np.count_nonzero(place_mask)) < 12:
+            continue
+        fused_crop[place_mask] = next_id
+        next_id += 1
+
+    if np.any(fused > 0):
+        occupied_guard = (
+            cv2.dilate(
+                (fused > 0).astype(np.uint8),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+            )
+            > 0
+        )
+    else:
+        occupied_guard = np.zeros((h, w), dtype=bool)
+
+    spot_thr = max(14.0, 3.0 * noise_sigma)
+    dark_spots = ((bh >= spot_thr) & (~occupied_guard)).astype(np.uint8)
+    if np.any(dark_spots):
+        n_spots, spot_lbls, spot_stats, _ = cv2.connectedComponentsWithStats(
+            dark_spots, connectivity=4
+        )
+        for sp_idx in range(1, n_spots):
+            sx, sy, sbw, sbh, sp_area = (int(v) for v in spot_stats[sp_idx])
+            if sp_area < 12 or sp_area > 110:
+                continue
+            if (sx == 0 and (sx + sbw) >= w) or (sy == 0 and (sy + sbh) >= h):
+                continue
+            sp_sub = (spot_lbls[sy : sy + sbh, sx : sx + sbw] == sp_idx).astype(np.uint8)
+            sp_pad = np.pad(sp_sub, ((1, 1), (1, 1)), mode="constant", constant_values=0)
+            scnts, _ = cv2.findContours(sp_pad, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            if not scnts:
+                continue
+            scnt = max(scnts, key=cv2.contourArea)
+            shull = cv2.convexHull(scnt)
+            shull_canvas = np.zeros_like(sp_pad)
+            cv2.fillPoly(shull_canvas, [shull], 1)
+            shull_px = max(int(np.count_nonzero(shull_canvas)), 1)
+            if float(sp_area) / float(shull_px) < 0.84:
+                continue
+            sp_filled_pad = np.zeros_like(sp_pad)
+            cv2.drawContours(sp_filled_pad, [scnt], -1, 1, thickness=cv2.FILLED)
+            sp_filled = sp_filled_pad[1:-1, 1:-1] > 0
+            if int(np.count_nonzero(sp_filled)) > 140:
+                continue
+            fused_crop = fused[sy : sy + sbh, sx : sx + sbw]
+            place_mask = sp_filled & (fused_crop == 0)
+            if int(np.count_nonzero(place_mask)) < 12:
+                continue
+            fused_crop[place_mask] = next_id
+            next_id += 1
+
+    # Seal any residual interior holes or split core islands before dark-pocket filtering
+    if np.any(fused > 0):
+        fused = _fill_label_holes_fast(fused)
+
+    # Reject dark inter-droplet background pockets (irregular low-solidity spots whose
+    # interior is noticeably darker than bright droplet interiors / surrounding rim).
+    if np.any(fused > 0):
+        bright_interior_ref = (
+            float(np.median([c[8] for c in priority_a]))
+            if priority_a
+            else float(max(ref_level, np.percentile(flat, 60.0)))
+        )
+        dark_pocket_cutoff = bright_interior_ref - max(15.0, 2.2 * noise_sigma)
+        max_fused_id = int(fused.max())
+        area_counts = np.bincount(fused.ravel(), minlength=max_fused_id + 1)
+        for lbl_id, sl in enumerate(ndi.find_objects(fused), start=1):
+            if sl is None:
+                continue
+            loc_area = int(area_counts[lbl_id])
+            if loc_area <= 0 or loc_area >= 600:
+                continue
+            sub_m = fused[sl] == lbl_id
+            sub_pad = np.pad(sub_m.astype(np.uint8), ((1, 1), (1, 1)), mode="constant", constant_values=0)
+            c_list, _ = cv2.findContours(sub_pad, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            if not c_list:
+                continue
+            c_main = max(c_list, key=cv2.contourArea)
+            h_main = cv2.convexHull(c_main)
+            h_canvas = np.zeros_like(sub_pad)
+            cv2.fillPoly(h_canvas, [h_main], 1)
+            loc_sol = float(loc_area) / float(max(int(np.count_nonzero(h_canvas)), 1))
+            if loc_sol >= 0.84:
+                continue
+            interior_med = float(np.median(flat[sl][sub_m]))
+            is_dark_pocket = interior_med < dark_pocket_cutoff
+            if not is_dark_pocket and loc_area >= 24:
+                y0_f = max(0, sl[0].start - 2)
+                y1_f = min(h, sl[0].stop + 2)
+                x0_f = max(0, sl[1].start - 2)
+                x1_f = min(w, sl[1].stop + 2)
+                loc_box = np.zeros((y1_f - y0_f, x1_f - x0_f), dtype=np.uint8)
+                loc_box[
+                    (sl[0].start - y0_f) : (sl[0].stop - y0_f),
+                    (sl[1].start - x0_f) : (sl[1].stop - x0_f),
+                ] = sub_m.astype(np.uint8)
+                ring_b = (cv2.dilate(loc_box, ring_se) > 0) & (loc_box == 0)
+                if np.any(ring_b):
+                    ring_b_mean = float(flat[y0_f:y1_f, x0_f:x1_f][ring_b].mean())
+                    if (ring_b_mean - interior_med) > 0.5 * contrast_min and interior_med < (dark_pocket_cutoff + 8.0):
+                        is_dark_pocket = True
+            if is_dark_pocket:
+                fused[sl][sub_m] = 0
+
+    # 3d. Re-index labels contiguously 1..N
+    unique_labels = np.unique(fused)
+    unique_labels = unique_labels[unique_labels > 0]
+    if unique_labels.size == 0:
+        return np.zeros((h, w), dtype=np.int32)
+    lut = np.zeros(int(unique_labels.max()) + 1, dtype=np.int32)
+    lut[unique_labels] = np.arange(1, unique_labels.size + 1, dtype=np.int32)
+    return lut[fused]
+
+
+@st.cache_data(show_spinner="🔷 Running Hybrid Vertex-Preserving Self-Shaping segmentation...")
+def cached_segment_self_shaping_hybrid(
+    image: np.ndarray,
+    base_diameter_px: float,
+    model_name: str = "cyto2",
+    custom_model_path: Optional[str] = None,
+    flow_threshold: float = 0.7,
+    cellprob_threshold: float = -1.0,
+    enable_clahe: bool = False,
+) -> np.ndarray:
+    """Cached wrapper for :func:`segment_self_shaping_hybrid`."""
+    return segment_self_shaping_hybrid(
+        image=image,
+        base_diameter_px=base_diameter_px,
+        model_name=model_name,
+        custom_model_path=custom_model_path,
+        flow_threshold=flow_threshold,
+        cellprob_threshold=cellprob_threshold,
+        enable_clahe=enable_clahe,
+    )
 
 
 if __name__ == "__main__":

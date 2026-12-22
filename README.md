@@ -6,7 +6,9 @@ PhasePix is a high-performance Streamlit application designed for automated deep
 
 ## Key Features
 
-> **Current build:** `📦 Build: 2026.12.08 (v2.0.3 - PhasePix 2.0.3 — Extended Large-Floc (N ≥ 10) Cluster Distribution)` — the exact string shown in the sidebar badge; the session manifest reports its `PhasePix Build Version` (`v2.0.3`) next to the source-image SHA-256.
+> **Current build:** `📦 Build: 2026-12-22 (v2.1.0 - PhasePix 2.1.0 — Self-Shaping Emulsion ML Analytics & Native Word OMML Docs)` — the exact string shown in the sidebar badge; the session manifest reports its `PhasePix Build Version` (`v2.1.0`) next to the source-image SHA-256.
+
+- **Self-Shaping Emulsion ML Analytics & Native Word OMML Docs (`shape_ml.py`, `docx_omml.py`, `cellpose_model.py`, `analyzer.py`, `visualizer.py`, `app.py`, `docs/`, v2.1.0)**: **(1) New Light Microscopy profile `🔷 Self-Shaping Emulsion (Geometric Shapes)`**: vertex-preserving hybrid segmentation (`Dark-Rim OpenCV extractor + Cellpose cyto2` small-sphere rescue, hole filling, priority fusion, and nested-mask containment filtering) classifies cooling emulsions into **5 geometric classes** (**🔵 Sphere**, **🟢 Triangle**, **🔴 Rod**, **🟠 Quadrilateral**, **🟣 Polygon**) plus **🟤 Unclassified** (with `D[3,2]` and `D[4,3]` reported strictly for spheres). **(2) Dual-engine classification & bundled production model**: choose between `📐 Rule-Based Physics + FFT (Zero-Shot)` and the bundled `🧠 Trained Lab ML Model` (`self_shaping_models/Self_Shaping_Emulsion.joblib`, auto-selected out of the box on `git pull`) — a calibrated Soft-Voting Ensemble (`ExtraTrees + RobustScaler/RBF-SVM + StandardScaler/LogisticRegression`) trained over **31 scale-, rotation-, and contrast-invariant descriptors** (classical/hull geometry, radial Fourier harmonics $H_2$–$H_8$, log-Hu moments, fine Douglas–Peucker facets/turning angles, and `P95-P5`-normalized brightfield optical contrast). **(3) Collapsible `🖼️ Visual QC & Few-Shot Shape Training Studio` & `🎯 8-px Morphological Floor` advisor**: instant `⭕ Outline Only` / `🎨 Fill + Outline` / `👁️ Raw` card overlay switcher, unambiguous 3-way labeling (`5 shapes` / `Unclassified` artifact rejection / `Skip`), `🔵 Auto-Add 25 Clean Spheres`, Stratified k-Fold CV diagnostics, interactive `🔍 Audit Conflicting Bank Labels`, and Section 4's live sub-8 px sliver advisor with one-click `🎯 Apply 8-px Morphological Floor`. **(4) Native Microsoft Word OMML equations**: pure-Python `docx_omml.py` compiles inline `$...$` and display `$$...$$` LaTeX into editable `<m:oMath>` / `<m:oMathPara>` elements (Cambria Math) across all 6 `docs/*.docx` manuals (55 display blocks, 505 total equations, 0 LaTeX leaks), tracked alongside `docs/.docx_generation_manifest.json`.
 
 - **Extended Large-Floc (`N ≥ 10`) Cluster Size Distribution (`analyzer.py`, `visualizer.py`, `app.py`, v2.0.3)**: when Confocal Fluorescence or flocculated dispersions place >70% of particles into `N_agg ≥ 10`, a single `Large Flocs (N ≥ 10)` bar hides the internal floc-size structure. **(1) Flexible binning engine (`analyzer.build_cluster_size_distribution()`)**: supports three modes — `extended` (default in `🔦 Confocal Fluorescence`: `1`, `2`, `3`, `4–9`, `10–19`, `20–49`, `50–99`, `100–199`, `200–499`, `≥ 500`, dynamically capped at the highest populated interval so no trailing empty bars appear), `custom_step` (`1`, `2`, `3`, `4–9`, plus uniform `ΔN` intervals starting at `10` with an optional overflow `≥ N_max` cutoff), and `compact` (legacy 5 classes, bit-for-bit identical). **(2) Publication-ready bar chart (`visualizer.plot_cluster_size_distribution()`)**: dynamically scales figure width, x-tick label rotation (`22°–45°`, `ha="right"`), and crisp top value annotations (`%` or count, plus subtle `(k cl.)` hints when `≤ 10` bars) across all three Y-axis metrics (`Share of Particles (%)`, `Total Particles (n)`, `Cluster Count (n)`). **(3) Interactive controls & 1:1 export (`🍇 Cluster & Coalescence Analytics`)**: Binning Mode selector, inline `Step ΔN` (`[5, 10, 20, 25, 50]`) and `Upper Cutoff (N_max)` (`0 = Auto`) controls, Y-Axis Metric radio, and synchronized `PNG` / `CSV` / expandable table exports.
 
@@ -95,14 +97,14 @@ PhasePix is a high-performance Streamlit application designed for automated deep
 ```text
 PhasePix/
 ├── app.py                            # Streamlit web application & UI dashboard
-├── analyzer.py                       # Morphological, photometric & D[3,2]/D[4,3] feature extraction
-├── cellpose_model.py                 # Cellpose inference wrapper with MPS / CUDA / CPU handling
+├── analyzer.py                       # Morphological, photometric, 31-descriptor & D[3,2]/D[4,3] extraction
+├── cellpose_model.py                 # Cellpose / SAM / hybrid dark-rim wrapper (MPS / CUDA / CPU)
+├── shape_ml.py                       # Few-Shot Soft-Voting ML Ensemble & multi-image training bank
+├── docx_omml.py                      # Pure-Python Markdown + LaTeX -> native Word OMML (.docx) builder
 ├── cpu_thread_guard.py               # Platform/hardware-aware CPU thread guard (Windows CPU-only fallback)
 ├── scale_detector.py                 # Automated SEM scale bar detection
-├── visualizer.py                     # Size-based phase sorting, overlay rendering & KDE visualization
-├── requirements.txt                  # Clean runtime dependencies
-├── light_calibration_presets.json    # Light microscopy objective calibration presets
-├── parameter_presets.json            # Built-in SEM / Light parameter presets
+├── visualizer.py                     # Phase overlays, LUT renderer, contact sheets & publication charts
+├── requirements.txt                  # Clean runtime dependencies (incl. scikit-learn & joblib)
 ├── Icon.ico                          # Application icon
 ├── phasepix.bat                      # Native Windows virtual environment launcher
 ├── phasepix_run.command              # Native macOS Finder launcher script
@@ -111,16 +113,21 @@ PhasePix/
 │   ├── PhasePix_Start.bat            # End-user auto-updating launcher
 │   ├── Create_Desktop_Shortcut.bat   # Desktop shortcut helper with the custom .ico
 │   └── PORTABLE_README.txt           # Instructions shipped inside the portable folder
+├── self_shaping_models\              # Local banks ignored (*_bank.csv); bundled model tracked
+│   └── Self_Shaping_Emulsion.joblib  # Pre-trained Soft-Voting Ensemble (31 descriptors)
 ├── images\                           # Micrographs - empty in the public repo (.gitkeep only)
 │   ├── sem\                          # SEM micrographs
 │   └── light\                        # Light microscopy images
 ├── models_cache\                     # Downloaded AI weights - local only (.gitkeep only in git)
-├── SOP_SEM.docx                      # Standard operating procedure - SEM workflow
-├── SOP_light.docx                    # Standard operating procedure - light microscopy workflow
-├── Methodology_SEM.docx              # Segmentation methodology - SEM
-├── Methodology_light.docx            # Segmentation methodology - light microscopy
-├── METHODOLOGY_AI Parameter_Advisor .docx   # AI Parameter Advisor methodology
-├── .gitignore                        # Keeps micrographs, weights and caches out of Git
+├── docs\                             # Curated SOP & Methodology docs (.md + OMML .docx twins)
+│   ├── SOP_SEM.md / SOP_SEM.docx
+│   ├── Methodology_SEM.md / Methodology_SEM.docx
+│   ├── SOP_Light.md / SOP_Light.docx
+│   ├── Methodology_Light.md / Methodology_Light.docx
+│   ├── SOP_CLSM.md / SOP_CLSM.docx
+│   ├── Methodology_CLSM.md / Methodology_CLSM.docx
+│   └── .docx_generation_manifest.json # SHA-256 sync manifest (phasepix-omml/2.0)
+├── .gitignore                        # Keeps micrographs, local banks, presets and caches out of Git
 └── README.md                         # Project documentation & run guide
 ```
 

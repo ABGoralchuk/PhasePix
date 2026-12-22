@@ -28,6 +28,8 @@ numpy
 pandas<3
 scipy
 scikit-image
+scikit-learn
+joblib
 opencv-python-headless
 Pillow<12
 tifffile

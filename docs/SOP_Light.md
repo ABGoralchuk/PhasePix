@@ -3,17 +3,17 @@
 > **Document:** `docs/SOP_Light.md` · **Downloadable Word twin:** `docs/SOP_Light.docx`
 > **System:** PhasePix — Quantitative Microstructure & Colloid Analyzer
 > **Modality:** 💡 Light (transmitted-light / brightfield) Microscopy
-> **Dispersed system:** 🟧 Fat droplets — 💧 liquid or ❄️ crystallised
-> **Revision:** 2.0.1 · **Validated on build:** v2.0.0 and later
+> **Dispersed system:** Fat droplets — 💧 liquid, ❄️ crystallised, or 🔷 self-shaping (5 geometric classes)
+> **Revision:** 2.1.0 · **Validated on build:** v2.0.3 and later
 
 | Field | Value |
 | --- | --- |
 | Procedure owner | Microscopy & Colloid Analytics Laboratory |
-| Target analyte | Fat globules / droplets, 0.5–50 µm (liquid or crystallised) |
+| Target analyte | Emulsion droplets, 0.5–150 µm (💧 liquid, ❄️ crystallised, or 🔷 self-shaping geometric shapes) |
 | Calibration route | Stored objective preset (µm/px), optional scale-bar override |
-| Segmentation engine | Cellpose `cyto2` / `cyto3`, optional multi-scale (coarse + fine) |
-| Deliverables | Droplet PSD, $D_{10}/D_{50}/D_{90}$, $D[3,2]$, $D[4,3]$, Span, counts |
-| Archive | CSV tables + PNG figures + JSON session manifest |
+| Segmentation engine | Cellpose `cyto2` / `cyto3` (optional multi-scale), or hybrid dark-rim + `cyto2` for 🔷 self-shaping |
+| Deliverables | Droplet PSD, per-class counts/shares, $D_{10}/D_{50}/D_{90}$, $D[3,2]$, $D[4,3]$, Span, 31-descriptor CSV |
+| Archive | CSV tables + PNG figures + JSON session manifest (+ optional `.joblib` model & `_bank.csv`) |
 
 ## 1. 🎯 Purpose and Scope
 
@@ -28,7 +28,12 @@ The procedure applies to:
 - **💧 Liquid Fat (Smooth Globules)** — homogeneous, near-spherical droplets;
 - **❄️ Crystallised Fat (Textured / Internal Crystals)** — globules containing
   internal crystal needles that must be smoothed away before segmentation,
-  otherwise the network splits one globule into several shards.
+  otherwise the network splits one globule into several shards;
+- **🔷 Self-Shaping Emulsion (Geometric Shapes)** — vertex-preserving hybrid
+  extraction and 5-class morphological classification (**🔵 Sphere**,
+  **🟢 Triangle**, **🔴 Rod**, **🟠 Quadrilateral**, **🟣 Polygon**, plus
+  **🟤 Unclassified**) using either the Zero-Shot physics + FFT engine or a
+  trained lab `.joblib` Soft-Voting ML Ensemble.
 
 **Out of scope:** air-bubble, adsorbed-fat and Pickering-corona analytics (a
 single-phase transmitted-light emulsion has no air phase, so 🛡️ Interfacial
@@ -125,6 +130,7 @@ In Section **4. Phase Classification** set the physical droplet window
 | --- | --- | --- |
 | 💧 Liquid Fat (Smooth Globules) | Homogeneous liquid droplets | No pre-smoothing, default AI diameter 5 µm, solidity gate 0.72 |
 | ❄️ Crystallised Fat (Textured) | Visible crystal needles inside droplets | Edge-preserving smoothing, default AI diameter 9 µm, solidity gate 0.84, multi-scale on |
+| 🔷 Self-Shaping Emulsion (Geometric Shapes) | Cooling emulsions forming faceted shapes | Hybrid dark-rim + `cyto2`, vertex-preserving (no smoothing), 31 descriptors, dual-engine (📐 Zero-Shot / 🧠 ML) |
 
 The physical-to-pixel conversion of the AI target scale is:
 
@@ -210,6 +216,92 @@ In **💾 Reproducibility & Export**, download the CSV tables, PNG figures and t
 JSON manifest. The manifest stores the objective preset, the profile, the gates
 and the image SHA-256 needed to regenerate the result.
 
+### 4.9 🔷 Self-Shaping Emulsion (Geometric Shapes) Workflow
+
+Use this procedure for cooling emulsions whose droplets crystallise or arrest
+into faceted geometries (**🔵 Sphere**, **🟢 Triangle**, **🔴 Rod**,
+**🟠 Quadrilateral**, **🟣 Polygon**, plus **🟤 Unclassified**).
+
+1. **Load micrographs & select objective calibration:**
+   - Place `.tif` micrographs in `images/light/` and select **💡 Light Microscopy**
+     in Sidebar **0. Imaging Modality**.
+   - In Section **3. Spatial Calibration**, choose the exact objective preset
+     matching the optics (e.g., `20x + 1.6x Objective` = `0.22989 µm/px` for 32×
+     brightfield).
+   - In Section **5. Cellpose AI Segmentation**, select
+     **🔷 Self-Shaping Emulsion (Geometric Shapes)**. Keep **Enable CLAHE
+     Preprocessing** unchecked so background grain is not amplified.
+
+2. **Lock a consistent Minimum Particle Size across the series (`💡 Min Size Advisor`):**
+   - In Section **4. Phase Classification** (**🔷 Self-Shaping Emulsion: Active
+     Size & Debris Filter**), inspect the live diagnostic card beneath **Min
+     Particle Size (µm)** showing the objective's morphological floor (`8 px`),
+     diffraction/sizing floor (`5 px`), and how many sub-8 px objects and
+     irregular slivers are present on the current frame.
+   - Click **`🎯 Apply 8-px Morphological Floor`** (e.g., `1.84 µm` at
+     `0.22989 µm/px`). Sub-8 px objects lack sufficient perimeter pixels to
+     resolve polygon corners or rod aspect ratios reliably; excluding them keeps
+     out-of-range debris out of `🟤 Unclassified`, counts, tables, and overlays.
+   - **Consistency rule:** lock the exact same **Min Particle Size (µm)** across
+     every temperature and time-point in an experimental series so phase shares
+     remain strictly comparable.
+
+3. **Choose the classification engine in Section 5:**
+   - **📐 Rule-Based Physics + FFT (Zero-Shot):** immediate formula-based
+     classification requiring no prior training data. Best for quick exploratory
+     checks or seeding a new training bank.
+   - **🧠 Trained Lab ML Model (`.joblib`):** Soft-Voting Ensemble (e.g.,
+     `Self_Shaping_Emulsion`) trained on your own verified droplets across
+     multiple micrographs. Adjust **🧠 Min ML Confidence** (default `0.45`):
+     objects whose highest class probability falls below this threshold are
+     routed to **🟤 Unclassified** rather than guessed.
+
+4. **Train, verify, and audit a lab model in `🖼️ Visual QC & Few-Shot Shape Training Studio`:**
+   - Open the collapsible expander **`📊 Interactive Dashboard → 🖼️ Visual QC &
+     Few-Shot Shape Training Studio`**. The **Model / Emulsion Series Name**
+     automatically reconnects to the most recently modified bank/model in
+     `self_shaping_models/` (defaulting to `Self_Shaping_Emulsion` when empty).
+   - Switch **👁️ Card Overlay** to **`⭕ Outline Only`** (default) so both the
+     unmodified raw droplet and its exact segmentation contour remain visible.
+     Use `🎨 Fill + Outline` to verify class color fills, or `👁️ Raw` only as a
+     quick glance (always double-check boundaries in **`⭕ Outline Only`**
+     before saving labels).
+   - Apply the **unambiguous 3-way labeling rule** on every card:
+     - **Cleanly segmented droplet:** select its true geometric class
+       (**🔵 sphere**, **🟢 triangle**, **🔴 rod**, **🟠 quadrilateral**, or
+       **🟣 polygon**).
+     - **Background pocket, debris, or fused cluster:** select
+       **🟤 Unclassified (Artifact / Train to Reject)** so the model learns to
+       reject non-droplet artifacts automatically.
+     - **Real droplet with a broken/clipped mask:** select
+       **⏭️ Skip (Bad Contour / Don't Train)** so defective contours never
+       corrupt the training bank or modify the particle.
+   - Click **`✅ Verify & Save All {N} Cards on This Page to Training Bank`**.
+     Use **`⬅️ Prev Image` / `Next Image ➡️`** to cover multiple micrographs
+     (target ≥ 15–20 clean examples per class across diverse temperatures).
+   - Click **`🔵 Auto-Add 25 Clean Spheres from This Image`** to seed the
+     baseline sphere class rapidly without manual clicking.
+   - Click **`🧠 Train / Retrain Lab Shape Model`**, inspect **CV Macro-F1**,
+     **Balanced Accuracy**, **Per-Class F1**, and the **Out-of-Fold Confusion
+     Matrix**, then open **`🔍 Audit Conflicting Bank Labels`** to inspect the
+     strongest model-vs-human disagreements in **`⭕ Outline Only`** view,
+     relabel edge cases, or remove bad-mask rows. Once ready, click **`✅ Activate
+     This Trained Model`**.
+
+5. **Final visual QC, spot corrections, and export:**
+   - Enable **`🔍 Highlight Non-Spherical Shapes (Outline-Only Spheres)`** at the
+     top of Sidebar Section 6 (or inside **🖌️ Manual Correction**) to render
+     abundant spheres as thin blue outlines so **🟢 Triangles**, **🔴 Rods**,
+     **🟠 Quadrilaterals**, **🟣 Polygons**, and **🟤 Unclassified** stand out
+     immediately.
+   - Perform spot corrections in **🖌️ Manual Correction**: use **🎨 Click to
+     Reclassify** for quick phase fixes or **📐 Straight Polygon Edges** with
+     **Exact Smooth Curve (Points)** to trace sharp triangles and quadrilaterals.
+   - Export the **Shape Composition Plot (PNG)**, **Shape Summary Table (CSV)**
+     (note that $D[3,2]$ and $D[4,3]$ are reported strictly for **🔵 Sphere**),
+     the individual particle CSV (containing all 31 scale- and rotation-invariant
+     descriptors + `shape_confidence`), and the JSON session manifest.
+
 ## 5. ✅ Acceptance Criteria and QC Checklist
 
 - [ ] Modality is 💡 Light and the objective preset matches the optics
@@ -220,6 +312,7 @@ and the image SHA-256 needed to regenerate the result.
 - [ ] $D[3,2] \le D[4,3]$ and both inside the declared size window.
 - [ ] $\ge 300$ droplets measured across $\ge 3$ fields.
 - [ ] Counts stable (± 2 %) when `cellprob_threshold` is nudged by ±0.5.
+- [ ] For 🔷 Self-Shaping series: identical **Min Particle Size (µm)** (via `🎯 Apply 8-px Morphological Floor`) locked across all frames, labels verified in **`⭕ Outline Only`**, and ML `CV Macro-F1` + conflict audit reviewed before batch export.
 - [ ] Manifest exported with the raw micrographs.
 
 ## 6. 🧯 Troubleshooting

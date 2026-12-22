@@ -92,10 +92,970 @@ _SHARD_STRIP_FRACTION_MIN = 0.50
 _SHARD_RIM_BAND_MIN_PX = 3
 
 
+SELF_SHAPING_CLASSES: Tuple[str, ...] = (
+    "sphere",
+    "triangle",
+    "rod",
+    "quadrilateral",
+    "polygon",
+)
+
+SELF_SHAPING_DISPLAY_NAMES: dict[str, str] = {
+    "sphere": "Sphere",
+    "triangle": "Triangle",
+    "rod": "Rod",
+    "quadrilateral": "Quadrilateral",
+    "polygon": "Polygon",
+}
+
+SHAPE_DESCRIPTOR_COLUMNS: Tuple[str, ...] = (
+    "rot_length_um",
+    "rot_width_um",
+    "rot_aspect_ratio",
+    "rectangularity",
+    "triangularity",
+    "circle_fill",
+    "radial_cv",
+    "hull_vertices",
+    "hull_circularity",
+    "tri_fill_hull",
+    "rect_fill_hull",
+    "circle_fill_hull",
+    "in_out_ratio",
+    "fft_h2",
+    "fft_h3",
+    "fft_h4",
+    "fft_h5",
+    "fft_h6",
+    "fft_h8",
+    "hu_log1",
+    "hu_log2",
+    "hu_log3",
+    "dp_verts_fine",
+    "max_edge_frac",
+    "top3_edge_frac",
+    "top4_edge_frac",
+    "max_turn_deg",
+    "border_touch_frac",
+    "opt_interior_z",
+    "opt_rim_contrast",
+    "opt_interior_std",
+    "opt_edge_grad",
+    "opt_core_vs_ring",
+)
+
+SHAPE_ML_FEATURES: Tuple[str, ...] = (
+    "solidity",
+    "hull_circularity",
+    "circularity",
+    "rot_aspect_ratio",
+    "rectangularity",
+    "tri_fill_hull",
+    "rect_fill_hull",
+    "circle_fill_hull",
+    "in_out_ratio",
+    "radial_cv",
+    "hull_vertices",
+    "fft_h2",
+    "fft_h3",
+    "fft_h4",
+    "fft_h5",
+    "fft_h6",
+    "fft_h8",
+    "hu_log1",
+    "hu_log2",
+    "hu_log3",
+    "dp_verts_fine",
+    "max_edge_frac",
+    "top3_edge_frac",
+    "top4_edge_frac",
+    "max_turn_deg",
+    "border_touch_frac",
+    "opt_interior_z",
+    "opt_rim_contrast",
+    "opt_interior_std",
+    "opt_edge_grad",
+    "opt_core_vs_ring",
+)
+
+_RADIAL_FFT_THETA = np.linspace(0.0, 2.0 * math.pi, 64, endpoint=False)
+
+
+def _contour_shape_descriptors(
+    contour: np.ndarray,
+    area_px_fallback: float,
+    pixel_to_um_ratio: float = 1.0,
+    binary_padded: Optional[np.ndarray] = None,
+) -> dict:
+    """
+    Compute scale- and rotation-invariant contour and convex-hull shape descriptors.
+
+    Uses exact external contour coordinates (``cv2.CHAIN_APPROX_NONE``) and
+    computes area-ratio invariants in Green's-theorem contour coordinate space so
+    squares reach ``rectangularity ~ 1.0``, concave cooling triangles score high
+    ``tri_fill_hull``, and discrete circles score ``hull_circularity >= 0.97``.
+    """
+    ratio = float(pixel_to_um_ratio) if float(pixel_to_um_ratio) > 0 else 1.0
+    cnt = np.asarray(contour, dtype=np.float32).reshape(-1, 1, 2)
+    c_area = float(cv2.contourArea(cnt))
+
+    (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
+    l_c = max(float(rw), float(rh))
+    w_c = min(float(rw), float(rh))
+    rot_len_px_phys = l_c + 1.0
+    rot_wid_px_phys = w_c + 1.0
+    rot_length_um = rot_len_px_phys * ratio
+    rot_width_um = rot_wid_px_phys * ratio
+    rot_aspect_ratio = rot_len_px_phys / max(rot_wid_px_phys, 1e-6)
+
+    if c_area >= 1.0 and l_c > 0.5 and w_c > 0.5:
+        rectangularity = float(np.clip(c_area / max(l_c * w_c, 1e-6), 0.0, 1.0))
+    else:
+        rectangularity = float(
+            np.clip(
+                float(area_px_fallback)
+                / max(rot_len_px_phys * rot_wid_px_phys, 1e-6),
+                0.0,
+                1.0,
+            )
+        )
+
+    try:
+        _, tri_pts = cv2.minEnclosingTriangle(cnt)
+        tri_area = (
+            float(abs(cv2.contourArea(tri_pts.astype(np.float32))))
+            if tri_pts is not None
+            else 0.0
+        )
+    except Exception:
+        tri_area = 0.0
+    triangularity = (
+        float(np.clip(c_area / max(tri_area, 1e-6), 0.0, 1.0))
+        if (c_area >= 1.0 and tri_area > 0.0)
+        else 0.0
+    )
+
+    try:
+        (_, _), r_enc = cv2.minEnclosingCircle(cnt)
+    except Exception:
+        r_enc = 0.0
+    if c_area >= 1.0 and r_enc > 0.25:
+        circle_fill = float(
+            np.clip(c_area / max(math.pi * (float(r_enc) ** 2), 1e-6), 0.0, 1.0)
+        )
+    else:
+        circle_fill = float(
+            np.clip(
+                float(area_px_fallback)
+                / max(math.pi * ((float(r_enc) + 0.5) ** 2), 1e-6),
+                0.0,
+                1.0,
+            )
+        )
+
+    fft_h2 = 0.0
+    fft_h3 = 0.0
+    fft_h4 = 0.0
+    fft_h5 = 0.0
+    fft_h6 = 0.0
+    fft_h8 = 0.0
+    hu_log1 = 0.0
+    hu_log2 = 0.0
+    hu_log3 = 0.0
+
+    pts = cnt.reshape(-1, 2).astype(np.float64)
+    if len(pts) > 0:
+        moments = cv2.moments(cnt)
+        if moments["m00"] > 0.0:
+            mx = float(moments["m10"] / moments["m00"])
+            my = float(moments["m01"] / moments["m00"])
+        else:
+            mx = float(pts[:, 0].mean())
+            my = float(pts[:, 1].mean())
+        dx = pts[:, 0] - mx
+        dy = pts[:, 1] - my
+        radii = np.hypot(dx, dy)
+        radial_cv = float(np.std(radii) / max(float(np.mean(radii)), 1e-6))
+        if len(pts) >= 4 and float(radii.max()) > 1e-6:
+            angles = np.mod(np.arctan2(dy, dx), 2.0 * math.pi)
+            order = np.argsort(angles)
+            ang_s = angles[order]
+            rad_s = radii[order]
+            ang_ext = np.concatenate([ang_s - 2.0 * math.pi, ang_s, ang_s + 2.0 * math.pi])
+            rad_ext = np.concatenate([rad_s, rad_s, rad_s])
+            r_uniform = np.interp(_RADIAL_FFT_THETA, ang_ext, rad_ext)
+            fft_mag = np.abs(np.fft.rfft(r_uniform))
+            r0 = max(float(fft_mag[0]), 1e-6)
+            fft_h2 = float(fft_mag[2] / r0)
+            fft_h3 = float(fft_mag[3] / r0)
+            fft_h4 = float(fft_mag[4] / r0)
+            fft_h5 = float(fft_mag[5] / r0)
+            fft_h6 = float(fft_mag[6] / r0)
+            fft_h8 = float(fft_mag[8] / r0)
+    else:
+        radial_cv = 0.0
+
+    hull = cv2.convexHull(cnt)
+    hull_perim = float(cv2.arcLength(hull, True))
+    hull_area = float(cv2.contourArea(hull))
+    dp_verts_fine = 0.0
+    max_edge_frac = 0.0
+    top3_edge_frac = 0.0
+    top4_edge_frac = 0.0
+    max_turn_deg = 0.0
+    if hull_perim > 0.0:
+        approx = cv2.approxPolyDP(hull, 0.03 * hull_perim, True)
+        hull_vertices = int(len(approx))
+        approx_fine = cv2.approxPolyDP(hull, 0.015 * hull_perim, True).reshape(-1, 2).astype(np.float64)
+        dp_verts_fine = float(len(approx_fine))
+        if len(approx_fine) >= 2:
+            edge_vecs = np.roll(approx_fine, -1, axis=0) - approx_fine
+            edge_lens = np.hypot(edge_vecs[:, 0], edge_vecs[:, 1])
+            poly_perim = float(edge_lens.sum())
+            if poly_perim > 1e-6:
+                seg_fracs = np.sort(edge_lens / poly_perim)[::-1]
+                max_edge_frac = float(seg_fracs[0])
+                top3_edge_frac = float(seg_fracs[:3].sum())
+                top4_edge_frac = float(seg_fracs[:4].sum())
+            v_prev = np.roll(edge_vecs, 1, axis=0)
+            v_next = edge_vecs
+            n_prev = np.hypot(v_prev[:, 0], v_prev[:, 1])
+            n_next = np.hypot(v_next[:, 0], v_next[:, 1])
+            valid_v = (n_prev > 1e-6) & (n_next > 1e-6)
+            if np.any(valid_v):
+                cos_a = np.clip(
+                    np.sum(v_prev[valid_v] * v_next[valid_v], axis=1)
+                    / (n_prev[valid_v] * n_next[valid_v]),
+                    -1.0,
+                    1.0,
+                )
+                max_turn_deg = float(np.max(np.degrees(np.arccos(cos_a))))
+    else:
+        hull_vertices = int(len(hull))
+    hull_circularity = (
+        float(np.clip((4.0 * math.pi * hull_area) / max(hull_perim ** 2, 1e-6), 0.0, 1.0))
+        if (hull_perim > 0.0 and hull_area > 0.0)
+        else 0.0
+    )
+
+    tri_fill_hull = (
+        float(np.clip(hull_area / max(tri_area, 1e-6), 0.0, 1.0))
+        if (hull_area >= 1.0 and tri_area > 0.0)
+        else 0.0
+    )
+    rect_fill_hull = (
+        float(np.clip(hull_area / max(l_c * w_c, 1e-6), 0.0, 1.0))
+        if (hull_area >= 1.0 and l_c > 0.5 and w_c > 0.5)
+        else float(rectangularity)
+    )
+    circle_fill_hull = (
+        float(np.clip(hull_area / max(math.pi * (float(r_enc) ** 2), 1e-6), 0.0, 1.0))
+        if (hull_area >= 1.0 and r_enc > 0.25)
+        else float(circle_fill)
+    )
+
+    # Binary-mask Hu moments + inscribed-to-circumscribed radius ratio
+    if binary_padded is not None and binary_padded.size > 0:
+        local_mask_u8 = (binary_padded > 0).astype(np.uint8)
+    elif len(pts) > 0:
+        min_xy = np.floor(pts.min(axis=0)).astype(np.int32)
+        max_xy = np.ceil(pts.max(axis=0)).astype(np.int32)
+        bw_loc = max(int(max_xy[0] - min_xy[0] + 1), 1)
+        bh_loc = max(int(max_xy[1] - min_xy[1] + 1), 1)
+        local_pad = np.zeros((bh_loc + 2, bw_loc + 2), dtype=np.uint8)
+        shifted_cnt = np.round(cnt - min_xy.reshape(1, 1, 2)).astype(np.int32) + 1
+        cv2.drawContours(local_pad, [shifted_cnt], -1, 1, thickness=cv2.FILLED)
+        local_mask_u8 = local_pad
+    else:
+        local_mask_u8 = np.zeros((0, 0), dtype=np.uint8)
+
+    if local_mask_u8.size > 0:
+        m_bin = cv2.moments(local_mask_u8, binaryImage=True)
+        if m_bin["m00"] > 0.0:
+            hu_raw = cv2.HuMoments(m_bin).flatten()
+            hu_logs = [
+                (
+                    float(-np.sign(float(hv_i)) * math.log10(max(abs(float(hv_i)), 1e-12)))
+                    + 0.0
+                )
+                for hv_i in hu_raw[:3]
+            ]
+            hu_log1, hu_log2, hu_log3 = hu_logs[0], hu_logs[1], hu_logs[2]
+        dt = cv2.distanceTransform(local_mask_u8, cv2.DIST_L2, 5)
+    else:
+        dt = np.zeros((0, 0), dtype=np.float32)
+
+    r_inscribed = float(dt.max()) if dt.size > 0 else 0.0
+    in_out_ratio = (
+        float(np.clip(r_inscribed / max(float(r_enc), 1e-6), 0.0, 1.0))
+        if r_enc > 0.25
+        else 1.0
+    )
+
+    return {
+        "rot_length_um": float(rot_length_um),
+        "rot_width_um": float(rot_width_um),
+        "rot_aspect_ratio": float(rot_aspect_ratio),
+        "rectangularity": float(rectangularity),
+        "triangularity": float(triangularity),
+        "circle_fill": float(circle_fill),
+        "radial_cv": float(radial_cv),
+        "hull_vertices": int(hull_vertices),
+        "hull_circularity": float(hull_circularity),
+        "tri_fill_hull": float(tri_fill_hull),
+        "rect_fill_hull": float(rect_fill_hull),
+        "circle_fill_hull": float(circle_fill_hull),
+        "in_out_ratio": float(in_out_ratio),
+        "fft_h2": float(fft_h2),
+        "fft_h3": float(fft_h3),
+        "fft_h4": float(fft_h4),
+        "fft_h5": float(fft_h5),
+        "fft_h6": float(fft_h6),
+        "fft_h8": float(fft_h8),
+        "hu_log1": float(hu_log1),
+        "hu_log2": float(hu_log2),
+        "hu_log3": float(hu_log3),
+        "dp_verts_fine": float(dp_verts_fine),
+        "max_edge_frac": float(max_edge_frac),
+        "top3_edge_frac": float(top3_edge_frac),
+        "top4_edge_frac": float(top4_edge_frac),
+        "max_turn_deg": float(max_turn_deg),
+        "border_touch_frac": 0.0,
+        "opt_interior_z": 0.0,
+        "opt_rim_contrast": 0.0,
+        "opt_interior_std": 0.0,
+        "opt_edge_grad": 0.0,
+        "opt_core_vs_ring": 0.0,
+    }
+
+
+def compute_shape_descriptors(
+    mask: np.ndarray,
+    pixel_to_um_ratio: float = 1.0,
+    raw_img: Optional[np.ndarray] = None,
+) -> pd.DataFrame:
+    """
+    Compute invariant geometric, facet, border, and optical shape descriptors
+    for every labeled object in ``mask``.
+
+    Extracts exact external contours (``cv2.CHAIN_APPROX_NONE``) on 1-px padded
+    bounding-box crops from ``scipy.ndimage.find_objects`` so border-touching
+    objects remain closed and runtime scales linearly with object area.
+
+    Args:
+        mask: 2D integer label mask (``0`` = background, ``1..N`` = objects).
+        pixel_to_um_ratio: Spatial calibration factor (µm/px).
+        raw_img: Optional 2D/3D micrograph aligned with ``mask`` used to compute
+            robust optical contrast features (``opt_*``).
+
+    Returns:
+        pd.DataFrame: Columns ``id`` plus :data:`SHAPE_DESCRIPTOR_COLUMNS`.
+    """
+    if not isinstance(mask, np.ndarray):
+        raise TypeError("mask must be a numpy ndarray.")
+    if pixel_to_um_ratio <= 0:
+        raise ValueError(f"pixel_to_um_ratio must be positive, got {pixel_to_um_ratio}")
+
+    mask_2d = mask.squeeze() if mask.ndim == 3 else mask
+    if mask_2d.ndim != 2:
+        raise ValueError(f"mask must be 2D, got shape {mask.shape}")
+
+    cols = ["id", *SHAPE_DESCRIPTOR_COLUMNS]
+    mask_int = mask_2d.astype(np.int32, copy=False)
+    if mask_int.size == 0 or int(mask_int.max()) <= 0:
+        return pd.DataFrame(columns=cols)
+
+    h_img, w_img = mask_int.shape[:2]
+    gray_f: Optional[np.ndarray] = None
+    grad_mag: Optional[np.ndarray] = None
+    img_med = 0.0
+    img_scale = 8.0
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+    if (
+        raw_img is not None
+        and isinstance(raw_img, np.ndarray)
+        and raw_img.ndim in (2, 3)
+        and raw_img.shape[:2] == (h_img, w_img)
+    ):
+        if raw_img.ndim == 3:
+            if raw_img.dtype == np.uint8 and raw_img.shape[2] >= 3:
+                gray_f = cv2.cvtColor(
+                    raw_img[:, :, :3], cv2.COLOR_RGB2GRAY
+                ).astype(np.float32)
+            else:
+                gray_f = raw_img[:, :, :3].astype(np.float32).mean(axis=-1)
+        else:
+            gray_f = raw_img.astype(np.float32, copy=False)
+        img_med = float(np.median(gray_f))
+        p05, p95 = np.percentile(gray_f, [5.0, 95.0])
+        img_scale = max(float(p95 - p05), 8.0)
+        gx_s = cv2.Sobel(gray_f, cv2.CV_32F, 1, 0, ksize=3)
+        gy_s = cv2.Sobel(gray_f, cv2.CV_32F, 0, 1, ksize=3)
+        grad_mag = np.hypot(gx_s, gy_s)
+
+    slices = find_objects(mask_int)
+    data: dict[str, list] = {name: [] for name in cols}
+
+    for obj_id, sl in enumerate(slices, start=1):
+        if sl is None:
+            continue
+        y0, y1 = int(sl[0].start), int(sl[0].stop)
+        x0, x1 = int(sl[1].start), int(sl[1].stop)
+        sub = (mask_int[sl] == obj_id).astype(np.uint8)
+        area_px = int(np.count_nonzero(sub))
+        if area_px <= 0:
+            continue
+        padded = np.pad(sub, ((1, 1), (1, 1)), mode="constant", constant_values=0)
+        cnts, _ = cv2.findContours(padded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not cnts:
+            continue
+        cnt = max(cnts, key=cv2.contourArea)
+        desc = _contour_shape_descriptors(
+            cnt,
+            area_px_fallback=float(area_px),
+            pixel_to_um_ratio=float(pixel_to_um_ratio),
+            binary_padded=padded,
+        )
+
+        # Fraction of external contour pixels within 2 px of any image border
+        c_pts = cnt.reshape(-1, 2)
+        if len(c_pts) > 0:
+            gx_c = x0 + c_pts[:, 0] - 1
+            gy_c = y0 + c_pts[:, 1] - 1
+            on_border = (
+                (gx_c <= 2) | (gx_c >= (w_img - 3)) | (gy_c <= 2) | (gy_c >= (h_img - 3))
+            )
+            desc["border_touch_frac"] = float(np.mean(on_border))
+
+        # Tight 3-px padded optical contrast descriptors
+        if gray_f is not None and grad_mag is not None:
+            py0 = max(0, y0 - 3)
+            py1 = min(h_img, y1 + 3)
+            px0 = max(0, x0 - 3)
+            px1 = min(w_img, x1 + 3)
+            loc_u8 = (mask_int[py0:py1, px0:px1] == obj_id).astype(np.uint8)
+            loc_bool = loc_u8 > 0
+            if np.any(loc_bool):
+                eroded = cv2.erode(loc_u8, k3) > 0
+                core_mask = eroded if np.any(eroded) else loc_bool
+                outer_ring_2px = (cv2.dilate(loc_u8, k5) > 0) & (~loc_bool)
+                inner_ring_1px = loc_bool & (~core_mask)
+                if not np.any(inner_ring_1px):
+                    inner_ring_1px = loc_bool
+                g_crop = gray_f[py0:py1, px0:px1]
+                grad_crop = grad_mag[py0:py1, px0:px1]
+                core_med = float(np.median(g_crop[core_mask]))
+                desc["opt_interior_z"] = float((core_med - img_med) / img_scale)
+                desc["opt_rim_contrast"] = (
+                    float((core_med - float(np.mean(g_crop[outer_ring_2px]))) / img_scale)
+                    if np.any(outer_ring_2px)
+                    else 0.0
+                )
+                desc["opt_interior_std"] = float(np.std(g_crop[loc_bool]) / img_scale)
+                desc["opt_edge_grad"] = float(np.mean(grad_crop[inner_ring_1px]) / img_scale)
+                desc["opt_core_vs_ring"] = float(
+                    (core_med - float(np.median(g_crop[inner_ring_1px]))) / img_scale
+                )
+
+        data["id"].append(int(obj_id))
+        for k in SHAPE_DESCRIPTOR_COLUMNS:
+            data[k].append(desc[k])
+
+    return pd.DataFrame(data, columns=cols)
+
+
+def classify_self_shaping_morphologies(
+    df: pd.DataFrame,
+    pixel_to_um_ratio: float = 1.0,
+    min_size_um: float = 0.50,
+    max_size_um: float = 150.0,
+    min_classify_px: float = 13.0,
+    min_solidity: float = 0.82,
+    rod_min_ar: float = 2.15,
+    tri_min_triangularity: float = 0.78,
+    quad_min_rectangularity: float = 0.80,
+    sphere_min_circularity: float = 0.86,
+    per_shape_min_um: Optional[dict[str, float]] = None,
+) -> pd.DataFrame:
+    """
+    Classify Self-Shaping Emulsion droplets using Method 1: Scale-Normalized
+    Radial FFT Harmonic Spectrum (``H2..H8``) and Soft Competitive Scoring.
+
+    Assigns ``phase_class`` in {``"sphere"``, ``"triangle"``, ``"rod"``,
+    ``"quadrilateral"``, ``"polygon"``, ``"Unclassified"``} alongside
+    ``shape_confidence`` (0–100%).
+    """
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        out = pd.DataFrame() if df is None else df.copy()
+        if "phase_class" not in out.columns:
+            out["phase_class"] = pd.Series(dtype=str)
+        if "shape_confidence" not in out.columns:
+            out["shape_confidence"] = pd.Series(dtype=float)
+        if "size_filtered" not in out.columns:
+            out["size_filtered"] = pd.Series(dtype=bool)
+        if "excluded" not in out.columns:
+            out["excluded"] = pd.Series(dtype=bool)
+        return out
+
+    ratio = float(pixel_to_um_ratio) if float(pixel_to_um_ratio) > 0 else 1.0
+    out = df.copy()
+
+    shape_min_map: dict[str, float] = {}
+    if isinstance(per_shape_min_um, dict):
+        for k, v in per_shape_min_um.items():
+            if v is not None:
+                try:
+                    shape_min_map[str(k).strip().lower()] = max(float(v), 0.0)
+                except (TypeError, ValueError):
+                    continue
+
+    def _passes_shape_min_um(shape_key: str, d_um_val: float) -> bool:
+        return d_um_val >= shape_min_map.get(shape_key, 0.0)
+
+    n_rows = len(out)
+    diam_um = pd.to_numeric(out.get("diameter_um", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    sol = pd.to_numeric(out.get("solidity", 1.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    circ = pd.to_numeric(out.get("circularity", 1.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+
+    if "rot_aspect_ratio" in out.columns:
+        rot_ar = pd.to_numeric(out["rot_aspect_ratio"], errors="coerce").fillna(1.0).to_numpy(dtype=float)
+    else:
+        rot_ar = pd.to_numeric(out.get("aspect_ratio", 1.0), errors="coerce").fillna(1.0).to_numpy(dtype=float)
+
+    if "rot_length_um" in out.columns:
+        rot_len = pd.to_numeric(out["rot_length_um"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    else:
+        rot_len = diam_um * np.sqrt(np.maximum(rot_ar, 1.0))
+
+    rect = pd.to_numeric(out.get("rectangularity", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    hverts = pd.to_numeric(out.get("hull_vertices", 0), errors="coerce").fillna(0).to_numpy(dtype=int)
+
+    if "hull_circularity" in out.columns:
+        hcirc = pd.to_numeric(out["hull_circularity"], errors="coerce").fillna(1.0).to_numpy(dtype=float)
+    elif "_hull_circularity" in out.columns:
+        hcirc = pd.to_numeric(out["_hull_circularity"], errors="coerce").fillna(1.0).to_numpy(dtype=float)
+    else:
+        hcirc = pd.to_numeric(out.get("circularity", 1.0), errors="coerce").fillna(1.0).to_numpy(dtype=float)
+
+    if "tri_fill_hull" in out.columns:
+        tri_hull = pd.to_numeric(out["tri_fill_hull"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    else:
+        tri_hull = pd.to_numeric(out.get("triangularity", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+
+    if "rect_fill_hull" in out.columns:
+        rect_hull = pd.to_numeric(out["rect_fill_hull"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    else:
+        rect_hull = rect
+
+    if "circle_fill_hull" in out.columns:
+        cfill_hull = pd.to_numeric(out["circle_fill_hull"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    else:
+        cfill_hull = pd.to_numeric(out.get("circle_fill", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+
+    if "in_out_ratio" in out.columns:
+        io_ratio = pd.to_numeric(out["in_out_ratio"], errors="coerce").fillna(1.0).to_numpy(dtype=float)
+    else:
+        io_ratio = np.ones(n_rows, dtype=float)
+
+    fft_h3_arr = pd.to_numeric(out.get("fft_h3", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    fft_h4_arr = pd.to_numeric(out.get("fft_h4", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    fft_h5_arr = pd.to_numeric(out.get("fft_h5", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    fft_h6_arr = pd.to_numeric(out.get("fft_h6", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    fft_h8_arr = pd.to_numeric(out.get("fft_h8", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+
+    def _clip01(val: float) -> float:
+        return 0.0 if val <= 0.0 else (1.0 if val >= 1.0 else float(val))
+
+    labels = ["Unclassified"] * n_rows
+    confs = np.zeros(n_rows, dtype=float)
+    size_filtered_flags = np.zeros(n_rows, dtype=bool)
+    _tri_min_px = max(10.0, 0.80 * float(min_classify_px))
+    _poly_min_px = max(float(min_classify_px), 22.0)
+
+    for idx in range(n_rows):
+        d_um = float(diam_um[idx])
+        s = float(sol[idx])
+        c = float(circ[idx])
+        d_px = d_um / ratio
+        ar = float(rot_ar[idx])
+        r = float(rect[idx])
+        hv = int(hverts[idx])
+        hc = float(hcirc[idx])
+        tfh = float(tri_hull[idx])
+        rfh = float(rect_hull[idx])
+        cfh = float(cfill_hull[idx])
+        io = float(io_ratio[idx])
+        h3 = float(fft_h3_arr[idx])
+        h4 = float(fft_h4_arr[idx])
+        h5 = float(fft_h5_arr[idx])
+        h6 = float(fft_h6_arr[idx])
+        h8 = float(fft_h8_arr[idx])
+
+        # Regular-n-gon normalized symmetry indices S_n = (n^2 - 1) * H_n
+        s3 = 8.0 * h3
+        s4 = 15.0 * h4
+        s5 = 24.0 * h5
+        s6 = 35.0 * h6
+        s8 = (63.0 * h8) if d_px >= 24.0 else 0.0
+
+        # Step 1: Global size bounds (mark out-of-range debris as size_filtered/excluded, not Unclassified)
+        if d_um < float(min_size_um) or d_um > float(max_size_um):
+            size_filtered_flags[idx] = True
+            labels[idx] = "size_filtered"
+            confs[idx] = 0.0
+            continue
+
+        # Step 2: Anti-pixelation resolution gate for tiny droplets (< min_classify_px)
+        # Placed before the general solidity gate so tiny elongated rod slivers
+        # (solidity >= 0.72) are never blocked or defaulted into fake spheres.
+        if d_px < float(min_classify_px):
+            if ar >= 2.0 and s >= 0.72 and _passes_shape_min_um("rod", float(rot_len[idx])):
+                labels[idx] = "rod"
+                confs[idx] = round(
+                    100.0 * _clip01(0.68 + 0.32 * _clip01((ar - 2.0) / 1.2)),
+                    1,
+                )
+            elif (
+                ar <= 1.38
+                and hc >= 0.85
+                and s >= 0.82
+                and _passes_shape_min_um("sphere", d_um)
+            ):
+                labels[idx] = "sphere"
+                confs[idx] = round(
+                    100.0 * _clip01(0.65 + 0.30 * _clip01((hc - 0.85) / 0.14)),
+                    1,
+                )
+            else:
+                labels[idx] = "Unclassified"
+                confs[idx] = 0.0
+            continue
+
+        # Step 3: Solidity gate with concave-sided cooling triangle rescue
+        # Require s >= 0.66, circularity >= 0.28, and hull_vertices <= 5 so jagged
+        # multi-lobe background crevices never slip into Triangle.
+        is_concave_tri = (
+            d_px >= _tri_min_px
+            and s >= 0.66
+            and c >= 0.28
+            and hv <= 5
+            and tfh >= max(0.75, float(tri_min_triangularity))
+            and rfh <= 0.72
+            and h3 >= 0.028
+        )
+        if s < float(min_solidity) and not is_concave_tri:
+            labels[idx] = "Unclassified"
+            confs[idx] = 0.0
+            continue
+
+        # Step 4: Soft competitive scores [0..1] across all 5 classes
+        sc_tri = 0.0
+        if (
+            s >= 0.66
+            and c >= 0.28
+            and hv <= 5
+            and tfh >= (float(tri_min_triangularity) - 0.03)
+            and h3 >= 0.028
+            and rfh <= 0.74
+            and _passes_shape_min_um("triangle", d_um)
+        ):
+            sc_tri = (
+                0.45 * _clip01((tfh - (float(tri_min_triangularity) - 0.08)) / 0.16)
+                + 0.35 * _clip01((s3 - 0.20) / 0.55)
+                + 0.20 * _clip01((0.75 - rfh) / 0.18)
+            )
+
+        sc_rod = 0.0
+        if (
+            ar >= float(rod_min_ar)
+            and r >= 0.62
+            and h3 < 0.045
+            and _passes_shape_min_um("rod", float(rot_len[idx]))
+        ):
+            sc_rod = (
+                0.45 * _clip01((ar - (float(rod_min_ar) - 0.30)) / 0.90)
+                + 0.30 * _clip01((r - 0.58) / 0.25)
+                + 0.25 * _clip01((0.045 - h3) / 0.035) * _clip01((0.84 - tfh) / 0.16)
+            )
+
+        sc_quad = 0.0
+        is_box_quad = (
+            r >= float(quad_min_rectangularity)
+            and cfh <= 0.78
+            and hc <= 0.915
+            and h3 < 0.035
+            and ar < float(rod_min_ar)
+            and (hv in (4, 5) or r >= 0.88)
+        )
+        is_diamond_quad = (
+            hv == 4
+            and s4 >= 0.62
+            and h3 < 0.025
+            and cfh <= 0.74
+            and hc <= 0.88
+            and ar < float(rod_min_ar)
+            and s >= 0.88
+        )
+        if (is_box_quad or is_diamond_quad) and _passes_shape_min_um("quadrilateral", d_um):
+            s_q_rect = _clip01((r - 0.74) / 0.18) if is_box_quad else _clip01((s4 - 0.50) / 0.50)
+            sc_quad = min(
+                1.0,
+                0.35 * s_q_rect
+                + 0.25 * _clip01((s4 - 0.25) / 0.65)
+                + 0.25 * _clip01((0.82 - cfh) / 0.22)
+                + 0.15 * _clip01((0.035 - h3) / 0.025)
+                + (0.10 if hv == 4 else 0.0),
+            )
+
+        sc_poly = 0.0
+        poly_sym = max(s5, s6, s8 if s4 < 0.45 else 0.0)
+        has_poly = (
+            d_px >= _poly_min_px
+            and s >= 0.90
+            and ar <= 1.35
+            and h3 < 0.042
+            and s4 < 0.50
+            and _passes_shape_min_um("polygon", d_um)
+            and (
+                (
+                    hc < 0.935
+                    and cfh < 0.85
+                    and (s5 >= 0.68 or s6 >= 0.68 or hv in (5, 6, 7))
+                )
+                or (
+                    d_px >= 30.0
+                    and s8 >= 0.72
+                    and s4 < 0.35
+                    and hc < 0.968
+                    and io < 0.915
+                )
+            )
+        )
+        if has_poly:
+            sc_poly = (
+                0.55 * _clip01((poly_sym - 0.45) / 0.50)
+                + 0.25 * _clip01((0.985 - hc) / 0.08)
+                + 0.20 * _clip01((0.950 - io) / 0.12)
+            )
+
+        sc_sph = 0.0
+        max_facet_sym = max(s3, s4, s5, s6, s8)
+        if hc >= 0.88 and ar < float(rod_min_ar) and _passes_shape_min_um("sphere", d_um):
+            sc_sph = (
+                0.30 * _clip01((hc - 0.88) / 0.10)
+                + 0.40 * _clip01((0.72 - max_facet_sym) / 0.52)
+                + 0.15 * _clip01((1.65 - ar) / 0.55)
+                + 0.15 * _clip01((io - 0.78) / 0.18)
+            )
+
+        scores_sorted = sorted(
+            (
+                ("triangle", sc_tri),
+                ("rod", sc_rod),
+                ("quadrilateral", sc_quad),
+                ("polygon", sc_poly),
+                ("sphere", sc_sph),
+            ),
+            key=lambda kv: kv[1],
+            reverse=True,
+        )
+        best_cls, best_sc = scores_sorted[0]
+        second_sc = scores_sorted[1][1]
+        if best_sc < 0.22:
+            labels[idx] = "Unclassified"
+            confs[idx] = round(best_sc * 100.0, 1)
+        else:
+            labels[idx] = best_cls
+            confs[idx] = round(
+                100.0 * _clip01(0.65 * best_sc + 0.35 * _clip01((best_sc - second_sc) / 0.35 + 0.35)),
+                1,
+            )
+
+    out["phase_class"] = labels
+    out["size_filtered"] = size_filtered_flags
+    out["excluded"] = size_filtered_flags
+    out["shape_confidence"] = np.round(confs, 1)
+    if "_hull_circularity" in out.columns:
+        out = out.drop(columns=["_hull_circularity"])
+    return out
+
+
+def compute_sub_resolution_diagnostics(
+    df: pd.DataFrame,
+    pixel_to_um_ratio: float,
+    floor_px: float = 8.0,
+) -> dict[str, Any]:
+    """
+    Compute objective morphological resolution floors and live sub-floor
+    sliver diagnostics for the current Self-Shaping micrograph.
+    """
+    ratio = float(pixel_to_um_ratio) if float(pixel_to_um_ratio) > 0 else 1.0
+    f_px = float(floor_px) if float(floor_px) > 0 else 8.0
+    res: dict[str, Any] = {
+        "floor_px": f_px,
+        "floor_um": round(f_px * ratio, 4),
+        "diffraction_floor_px": 5.0,
+        "diffraction_floor_um": round(5.0 * ratio, 4),
+        "total_objects": 0,
+        "sub_floor_count": 0,
+        "sub_floor_pct": 0.0,
+        "tiny_rod_count": 0,
+        "tiny_sphere_count": 0,
+        "irregular_sliver_count": 0,
+        "irregular_sliver_pct": 0.0,
+    }
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return res
+
+    n_total = len(df)
+    diam_um = pd.to_numeric(df.get("diameter_um", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    diam_px = diam_um / ratio
+    if "rot_aspect_ratio" in df.columns:
+        rot_ar = pd.to_numeric(df["rot_aspect_ratio"], errors="coerce").fillna(1.0).to_numpy(dtype=float)
+    else:
+        rot_ar = pd.to_numeric(df.get("aspect_ratio", 1.0), errors="coerce").fillna(1.0).to_numpy(dtype=float)
+    sol = pd.to_numeric(df.get("solidity", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    if "hull_circularity" in df.columns:
+        hcirc = pd.to_numeric(df["hull_circularity"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    else:
+        hcirc = pd.to_numeric(df.get("circularity", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+
+    sub_mask = diam_px < f_px
+    n_sub = int(np.sum(sub_mask))
+    tiny_rod = sub_mask & (rot_ar >= 2.0) & (sol >= 0.72)
+    tiny_sphere = (
+        sub_mask
+        & (~tiny_rod)
+        & (rot_ar <= 1.38)
+        & (hcirc >= 0.85)
+        & (sol >= 0.82)
+    )
+    tiny_irreg = sub_mask & (~tiny_rod) & (~tiny_sphere)
+
+    n_rod = int(np.sum(tiny_rod))
+    n_sph = int(np.sum(tiny_sphere))
+    n_irreg = int(np.sum(tiny_irreg))
+
+    res.update(
+        {
+            "total_objects": n_total,
+            "sub_floor_count": n_sub,
+            "sub_floor_pct": round(100.0 * n_sub / max(n_total, 1), 1),
+            "tiny_rod_count": n_rod,
+            "tiny_sphere_count": n_sph,
+            "irregular_sliver_count": n_irreg,
+            "irregular_sliver_pct": round(100.0 * n_irreg / max(n_sub, 1), 1),
+        }
+    )
+    return res
+
+
+def summarize_self_shaping_classes(df: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """
+    Aggregate Self-Shaping Emulsion measurements across the 5 geometric shape classes.
+
+    Moment diameters ``D[3,2]`` and ``D[4,3]`` assume spherical 3D volume/surface
+    scaling and are reported strictly for ``Sphere`` (``NaN`` for anisotropic
+    shapes and ``Total Classified``).
+    """
+    cols = [
+        "Shape Class",
+        "Count (n)",
+        "Count Share (%)",
+        "Area Share (%)",
+        "Mean d_eq (µm)",
+        "Median D50 (µm)",
+        "Mean Area (µm²)",
+        "D[3,2] (µm)",
+        "D[4,3] (µm)",
+        "Mean Length L (µm)",
+        "Mean Width W (µm)",
+        "Mean Aspect Ratio",
+    ]
+
+    def _empty_row(label: str) -> dict:
+        is_sphere = label == "Sphere"
+        return {
+            "Shape Class": label,
+            "Count (n)": 0,
+            "Count Share (%)": 0.0,
+            "Area Share (%)": 0.0,
+            "Mean d_eq (µm)": 0.0,
+            "Median D50 (µm)": 0.0,
+            "Mean Area (µm²)": 0.0,
+            "D[3,2] (µm)": 0.0 if is_sphere else float("nan"),
+            "D[4,3] (µm)": 0.0 if is_sphere else float("nan"),
+            "Mean Length L (µm)": 0.0,
+            "Mean Width W (µm)": 0.0,
+            "Mean Aspect Ratio": 0.0,
+        }
+
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty or "phase_class" not in df.columns:
+        rows = [_empty_row(SELF_SHAPING_DISPLAY_NAMES[k]) for k in SELF_SHAPING_CLASSES]
+        rows.append(_empty_row("Total Classified"))
+        return pd.DataFrame(rows, columns=cols)
+
+    work = df.copy()
+    if "size_filtered" in work.columns or "excluded" in work.columns:
+        sf_col = pd.Series(False, index=work.index)
+        if "size_filtered" in work.columns:
+            sf_col = sf_col | work["size_filtered"].fillna(False).astype(bool)
+        if "excluded" in work.columns:
+            sf_col = sf_col | work["excluded"].fillna(False).astype(bool)
+        work = work[~sf_col].copy()
+    work["_phase_norm"] = work["phase_class"].astype(str).str.strip().str.lower()
+    classified = work[work["_phase_norm"].isin(SELF_SHAPING_CLASSES)].copy()
+    total_count = int(len(classified))
+    total_area = float(
+        pd.to_numeric(classified.get("area_um2", 0.0), errors="coerce").fillna(0.0).sum()
+    )
+
+    def _build_row(label: str, subset: pd.DataFrame) -> dict:
+        cnt = int(len(subset))
+        if cnt == 0:
+            return _empty_row(label)
+        diams = pd.to_numeric(subset.get("diameter_um", 0.0), errors="coerce").dropna().to_numpy(dtype=float)
+        areas = pd.to_numeric(subset.get("area_um2", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        len_col = "rot_length_um" if "rot_length_um" in subset.columns else "major_axis_um"
+        wid_col = "rot_width_um" if "rot_width_um" in subset.columns else "minor_axis_um"
+        ar_col = "rot_aspect_ratio" if "rot_aspect_ratio" in subset.columns else "aspect_ratio"
+        lens = pd.to_numeric(subset.get(len_col, 0.0), errors="coerce").dropna().to_numpy(dtype=float)
+        wids = pd.to_numeric(subset.get(wid_col, 0.0), errors="coerce").dropna().to_numpy(dtype=float)
+        ars = pd.to_numeric(subset.get(ar_col, 0.0), errors="coerce").dropna().to_numpy(dtype=float)
+
+        gran = _compute_granulometry_dict(diams)
+        area_sum = float(areas.sum())
+        is_sphere = label == "Sphere"
+        return {
+            "Shape Class": label,
+            "Count (n)": cnt,
+            "Count Share (%)": round(100.0 * cnt / total_count, 2) if total_count > 0 else 0.0,
+            "Area Share (%)": round(100.0 * area_sum / total_area, 2) if total_area > 0 else 0.0,
+            "Mean d_eq (µm)": round(float(np.mean(diams)), 2) if diams.size > 0 else 0.0,
+            "Median D50 (µm)": float(gran["D50 (µm)"]),
+            "Mean Area (µm²)": round(float(np.mean(areas)), 2) if areas.size > 0 else 0.0,
+            "D[3,2] (µm)": float(gran["D[3,2] (µm)"]) if is_sphere else float("nan"),
+            "D[4,3] (µm)": float(gran["D[4,3] (µm)"]) if is_sphere else float("nan"),
+            "Mean Length L (µm)": round(float(np.mean(lens)), 2) if lens.size > 0 else 0.0,
+            "Mean Width W (µm)": round(float(np.mean(wids)), 2) if wids.size > 0 else 0.0,
+            "Mean Aspect Ratio": round(float(np.mean(ars)), 2) if ars.size > 0 else 0.0,
+        }
+
+    records = []
+    for cls_key in SELF_SHAPING_CLASSES:
+        sub = classified[classified["_phase_norm"] == cls_key]
+        records.append(_build_row(SELF_SHAPING_DISPLAY_NAMES[cls_key], sub))
+    records.append(_build_row("Total Classified", classified))
+    return pd.DataFrame(records, columns=cols)
+
+
 def extract_metrics(
     original_image: np.ndarray,
     mask: np.ndarray,
     pixel_to_um_ratio: float = 1.0,
+    include_shape_descriptors: bool = False,
 ) -> pd.DataFrame:
     """
     Extract morphological and photometric metrics for each segmented object in the mask.
@@ -247,7 +1207,16 @@ def extract_metrics(
         data["centroid_x"].append(float(col))
         data["centroid_y"].append(float(row))
 
-    return pd.DataFrame(data, columns=columns)
+    res_df = pd.DataFrame(data, columns=columns)
+    if include_shape_descriptors and not res_df.empty:
+        shape_df = compute_shape_descriptors(
+            mask_labeled,
+            pixel_to_um_ratio=pixel_to_um_ratio,
+            raw_img=original_image,
+        )
+        if not shape_df.empty:
+            res_df = res_df.merge(shape_df, on="id", how="left")
+    return res_df
 
 
 def _compute_granulometry_dict(diameters: np.ndarray) -> dict:
@@ -319,6 +1288,12 @@ def calculate_granulometry_metrics(
         ("fat_particles", "Fat Particles"),
         # Confocal Fluorescence (CLSM) single dispersed phase: silica microspheres.
         ("silica", "Silica"),
+        # Self-Shaping Emulsion (Light Microscopy) 5 geometric droplet classes.
+        ("sphere", "Sphere"),
+        ("triangle", "Triangle"),
+        ("rod", "Rod"),
+        ("quadrilateral", "Quadrilateral"),
+        ("polygon", "Polygon"),
         ("air_bubbles", "Air Bubbles"),
         ("unclassified", "Unclassified"),
     ]
@@ -334,6 +1309,9 @@ def calculate_granulometry_metrics(
             subset = df[mask_phase][diameter_col].values
             if len(subset) > 0:
                 stats = _compute_granulometry_dict(subset)
+                if p_key.lower() in ("triangle", "rod", "quadrilateral", "polygon"):
+                    stats["D[3,2] (µm)"] = float("nan")
+                    stats["D[4,3] (µm)"] = float("nan")
                 stats["Phase"] = p_name
                 records.append(stats)
 
@@ -972,7 +1950,16 @@ def calculate_manual_object_metrics(
         else 1.0
     )
 
-    return {
+    shape_desc = _contour_shape_descriptors(
+        pts_arr,
+        area_px_fallback=float(area_px),
+        pixel_to_um_ratio=float(pixel_to_um_ratio),
+    )
+    rect_full = cv2.minAreaRect(pts_arr)
+    rot_len_px = max(float(rect_full[1][0]), float(rect_full[1][1])) + 1.0
+    rot_wid_px = min(float(rect_full[1][0]), float(rect_full[1][1])) + 1.0
+
+    result_dict = {
         "id": obj_id,
         "area_um2": area_um2,
         "diameter_um": diameter_um,
@@ -984,7 +1971,11 @@ def calculate_manual_object_metrics(
         "circularity": circularity,
         "centroid_x": cx,
         "centroid_y": cy,
+        "rot_length_px": rot_len_px,
+        "rot_width_px": rot_wid_px,
     }
+    result_dict.update(shape_desc)
+    return result_dict
 
 
 def parse_canvas_manual_objects_from_raster(
@@ -1399,6 +2390,7 @@ def segment_box_to_smooth_contour(
     num_points: int = 160,
     invert_brightfield: bool = False,
     sam_model_type: str = "vit_b",
+    preserve_vertices: bool = False,
 ) -> Optional[np.ndarray]:
     """
     Convert a user-drawn bounding box ("Smart Box") into a smooth closed contour.
@@ -1471,6 +2463,7 @@ def segment_box_to_smooth_contour(
             cellpose_model=cellpose_model,
             invert_brightfield=bool(invert_brightfield),
             sam_model_type=sam_model_type,
+            preserve_vertices=bool(preserve_vertices),
         )
     except Exception:
         mask = None
@@ -1502,8 +2495,17 @@ def segment_box_to_smooth_contour(
     # Safety net: a contour that fills almost the entire drawn box AND almost its own
     # bounding box is the user's rectangle leaking through segmentation — never let it
     # masquerade as a particle (the inscribed ellipse is always a valid fallback).
-    if box_fill >= 0.93 and rectangularity >= 0.93:
+    if box_fill >= 0.93 and rectangularity >= 0.93 and not preserve_vertices:
         return _inscribed_ellipse()
+
+    if preserve_vertices:
+        # Vertex-preserving mode (Self-Shaping Emulsion): never apply Fourier smoothing,
+        # which rounds off sharp triangle tips, polygon vertices, and rod ends.
+        eps = max(0.5, 0.004 * perimeter_px)
+        approx = cv2.approxPolyDP(cnt, eps, True)
+        if approx is not None and len(approx) >= 3:
+            return approx.reshape(-1, 2).astype(np.float32)
+        return cnt_pts
 
     # Small or highly circular objects need fewer harmonics (6) to stay round;
     # larger irregular pores keep 8 harmonics for the true SEM wall shape.
@@ -1531,6 +2533,8 @@ def parse_canvas_manual_objects(
     auto_snap_mode: Optional[Union[str, bool]] = None,
     invert_brightfield: bool = False,
     sam_model_type: str = "vit_b",
+    preserve_vertices: bool = False,
+    straight_polygon_edges: bool = False,
     **kwargs,
 ) -> Tuple[list[dict], list[dict]]:
     """
@@ -1743,13 +2747,17 @@ def parse_canvas_manual_objects(
                 mean_y = float(pts_xy[:, 1].mean())
                 angles = np.arctan2(pts_xy[:, 1] - mean_y, pts_xy[:, 0] - mean_x)
                 ordered_pts = pts_xy[np.argsort(angles)]
-                # Interpolating periodic cubic spline: the curve passes EXACTLY through
-                # every user click (0.0 px offset) — no Fourier harmonics, no gradients.
-                if is_geometric_mode:
-                    refined_contour = _fit_smooth_ellipse_contour(ordered_pts, num_points=160)
+                if bool(straight_polygon_edges):
+                    refined_contour = ordered_pts.astype(np.float32)
+                    _commit_contour(refined_contour, "exact_polygon")
                 else:
-                    refined_contour = _generate_periodic_bspline(ordered_pts, num_points=160)
-                _commit_contour(refined_contour, "exact_manual")
+                    # Interpolating periodic cubic spline: the curve passes EXACTLY through
+                    # every user click (0.0 px offset) — no Fourier harmonics, no gradients.
+                    if is_geometric_mode:
+                        refined_contour = _fit_smooth_ellipse_contour(ordered_pts, num_points=160)
+                    else:
+                        refined_contour = _generate_periodic_bspline(ordered_pts, num_points=160)
+                    _commit_contour(refined_contour, "exact_manual")
             elif len(pts_xy) == 2:
                 p1, p2 = pts_xy[0], pts_xy[1]
                 center = (p1 + p2) / 2.0
@@ -1878,6 +2886,7 @@ def parse_canvas_manual_objects(
                         num_points=160,
                         invert_brightfield=bool(invert_brightfield),
                         sam_model_type=sam_model_type,
+                        preserve_vertices=bool(preserve_vertices),
                     )
                     if box_contour is not None and len(box_contour) >= 3:
                         _commit_contour(box_contour, "smart_box")
@@ -1893,7 +2902,6 @@ def parse_canvas_manual_objects(
         if raster_metrics:
             return raster_metrics, raster_polys
 
-    return metrics_list, polygons_list
     return metrics_list, polygons_list
 
 
@@ -4185,7 +5193,7 @@ def compute_matrix_coalescence_metrics(
             work["phase_class"]
             .astype(str)
             .str.lower()
-            .isin(["fat_particles", "silica"])
+            .isin(["fat_particles", "silica", *SELF_SHAPING_CLASSES])
         ].copy()
     work["id"] = pd.to_numeric(work["id"], errors="coerce")
     work = work[work["id"].notna()].copy()

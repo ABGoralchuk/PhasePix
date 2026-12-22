@@ -57,10 +57,8 @@ Phasepix_code_2.txt
 .phasepix_image_stamp
 Icon_full.ico
 
-# Documentation hub: the Markdown sources and the curated Word files in docs/
-# are tracked deliberately, but the per-machine generation manifest (hashes +
-# timestamps) and interrupted writes are not.
-docs/.docx_generation_manifest.json
+# Documentation hub: Markdown sources, generated OMML Word twins, and the
+# generation manifest in docs/ are tracked; interrupted writes are ignored.
 docs/*.docx.tmp
 
 # Temporary backups written by the one-click updater while presets are parked
@@ -74,6 +72,11 @@ docs/*.docx.tmp
 parameter_presets.json
 light_calibration_presets.json
 clsm_calibration_presets.json
+
+# Local trained Few-Shot Self-Shaping models and training banks
+# Track only the validated production model so colleagues receive it on git pull
+self_shaping_models/*
+!self_shaping_models/Self_Shaping_Emulsion.joblib
 
 # OS specific
 .DS_Store

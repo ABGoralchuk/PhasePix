@@ -4,7 +4,7 @@ Separates objects into air bubbles and fat particles based on mean intensity thr
 and plots comparative kernel density estimations (KDE).
 """
 
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 import logging
 import math
 import cv2
@@ -32,9 +32,33 @@ PALETTE_COLORS = {
     # Unclassified underlay (#32CD32), and always lighter than the interior
     # adsorbed_fat honey-gold (#E6AF00) above.
     "corona_fat": "#FFF220",
+    "sphere": "#37AFFF",         # Sky Blue (Self-Shaping Emulsion)
+    "triangle": "#00D25F",       # Vivid Emerald Green (Self-Shaping Emulsion)
+    "rod": "#F54141",            # Crimson Red (Self-Shaping Emulsion)
+    "quadrilateral": "#FFA500",  # Bright Amber/Orange (Self-Shaping Emulsion)
+    "polygon": "#B955FF",        # Vivid Purple (Self-Shaping Emulsion)
     "Unclassified": "#32cd32",   # Lime Green for unclassified particles (RGB 50, 205, 50)
     "unclassified": "#32cd32",   # Lime Green alias
 }
+
+SELF_SHAPING_RGB = {
+    "sphere": (55, 175, 255),         # Sky Blue
+    "triangle": (0, 210, 95),         # Vivid Emerald Green
+    "rod": (245, 65, 65),             # Crimson Red
+    "quadrilateral": (255, 165, 0),   # Bright Amber/Orange
+    "polygon": (185, 85, 255),        # Vivid Purple
+}
+
+SELF_SHAPING_EDGE_RGB = {
+    "sphere": (15, 125, 225),
+    "triangle": (0, 155, 65),
+    "rod": (195, 25, 25),
+    "quadrilateral": (210, 120, 0),
+    "polygon": (140, 40, 220),
+}
+
+SELF_SHAPING_UNCLASSIFIED_RGB = (150, 82, 45)  # Warm Brown (#96522D)
+SELF_SHAPING_UNCLASSIFIED_EDGE_RGB = (105, 50, 20)  # Dark Brown outline
 
 # Number of histogram bars used when the caller supplies no binning preference.
 # A fixed default (instead of bins="auto") keeps bar heights comparable across
@@ -903,6 +927,140 @@ def plot_cluster_size_distribution(
     return fig, ax
 
 
+def plot_shape_composition(
+    summary_df: Optional[pd.DataFrame],
+    dpi: int = 130,
+) -> Tuple[plt.Figure, np.ndarray]:
+    """
+    Plot Count Share (%) and Area Share (%) across the 5 Self-Shaping classes.
+
+    Args:
+        summary_df: Output DataFrame of ``analyzer.summarize_self_shaping_classes``.
+        dpi: Figure resolution passed to ``plt.subplots``.
+
+    Returns:
+        Tuple[plt.Figure, np.ndarray]: Figure and 2-element array of Axes.
+    """
+    fig, axes = plt.subplots(1, 2, figsize=(10.4, 4.0), dpi=dpi)
+    shape_order = ["Sphere", "Triangle", "Rod", "Quadrilateral", "Polygon"]
+    key_order = ["sphere", "triangle", "rod", "quadrilateral", "polygon"]
+    bar_colors = [PALETTE_COLORS[k] for k in key_order]
+
+    if (
+        not isinstance(summary_df, pd.DataFrame)
+        or summary_df.empty
+        or "Shape Class" not in summary_df.columns
+    ):
+        for ax, sub_title, ylabel in zip(
+            axes,
+            ["Count Share by Shape Class", "Area Share by Shape Class"],
+            ["Count Share (%)", "Area Share (%)"],
+        ):
+            ax.text(
+                0.5,
+                0.5,
+                "No classified shape data available.",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+                fontsize=10,
+                color="#555555",
+                style="italic",
+            )
+            ax.set_title(sub_title, fontsize=11, weight="bold", pad=8)
+            ax.set_ylabel(ylabel, fontsize=10)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+        fig.tight_layout()
+        return fig, axes
+
+    sub = summary_df[summary_df["Shape Class"].isin(shape_order)].copy()
+    sub = sub.set_index("Shape Class").reindex(shape_order).fillna(0.0).reset_index()
+
+    labels = sub["Shape Class"].tolist()
+    counts = pd.to_numeric(sub["Count (n)"], errors="coerce").fillna(0).astype(int).tolist()
+    count_shares = pd.to_numeric(sub["Count Share (%)"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    area_shares = pd.to_numeric(sub["Area Share (%)"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    x_pos = np.arange(len(labels), dtype=float)
+
+    # Left panel: Count Share (%)
+    ax_cnt = axes[0]
+    bars_cnt = ax_cnt.bar(
+        x_pos,
+        count_shares,
+        color=bar_colors,
+        edgecolor="#333333",
+        linewidth=0.6,
+        alpha=0.92,
+        width=0.65,
+    )
+    ax_cnt.set_axisbelow(True)
+    ax_cnt.yaxis.grid(True, linestyle="--", alpha=0.35, color="#888888")
+    ax_cnt.spines["top"].set_visible(False)
+    ax_cnt.spines["right"].set_visible(False)
+    ax_cnt.set_xticks(x_pos)
+    ax_cnt.set_xticklabels(labels, rotation=18, ha="right", rotation_mode="anchor", fontsize=9)
+    ax_cnt.set_ylabel("Count Share (%)", fontsize=10)
+    ax_cnt.set_title("Count Share by Geometric Class", fontsize=11, weight="bold", pad=10)
+    y_max_cnt = float(np.max(count_shares)) if count_shares.size > 0 else 0.0
+    ax_cnt.set_ylim(0.0, max(1.0, y_max_cnt * 1.26) if y_max_cnt > 0 else 1.0)
+
+    for rect, pct, cnt_val in zip(bars_cnt, count_shares, counts):
+        if cnt_val <= 0 and pct <= 0.0:
+            continue
+        ax_cnt.annotate(
+            f"{pct:.1f}%\n(n={cnt_val})",
+            xy=(rect.get_x() + rect.get_width() / 2.0, rect.get_height()),
+            xytext=(0, 3),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=8,
+            fontweight="semibold",
+            color="#222222",
+        )
+
+    # Right panel: Area Share (%)
+    ax_area = axes[1]
+    bars_area = ax_area.bar(
+        x_pos,
+        area_shares,
+        color=bar_colors,
+        edgecolor="#333333",
+        linewidth=0.6,
+        alpha=0.92,
+        width=0.65,
+    )
+    ax_area.set_axisbelow(True)
+    ax_area.yaxis.grid(True, linestyle="--", alpha=0.35, color="#888888")
+    ax_area.spines["top"].set_visible(False)
+    ax_area.spines["right"].set_visible(False)
+    ax_area.set_xticks(x_pos)
+    ax_area.set_xticklabels(labels, rotation=18, ha="right", rotation_mode="anchor", fontsize=9)
+    ax_area.set_ylabel("Area Share (%)", fontsize=10)
+    ax_area.set_title("Area Share by Geometric Class", fontsize=11, weight="bold", pad=10)
+    y_max_area = float(np.max(area_shares)) if area_shares.size > 0 else 0.0
+    ax_area.set_ylim(0.0, max(1.0, y_max_area * 1.20) if y_max_area > 0 else 1.0)
+
+    for rect, pct in zip(bars_area, area_shares):
+        if pct <= 0.0:
+            continue
+        ax_area.annotate(
+            f"{pct:.1f}%",
+            xy=(rect.get_x() + rect.get_width() / 2.0, rect.get_height()),
+            xytext=(0, 3),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=8.5,
+            fontweight="semibold",
+            color="#222222",
+        )
+
+    fig.tight_layout()
+    return fig, axes
+
+
 #: Publication-ready column order of the adsorbed-globule table. Internal bookkeeping
 #: flags (``in_bubble``, ``is_partial_in_bubble``, ``area_px``, …) are deliberately
 #: never exported — full raw particle data lives in 🔬 Metrics / 💾 Reproducibility.
@@ -1371,6 +1529,123 @@ def _draw_clsm_silica_spheres(
                 )
 
 
+def render_self_shaping_lut_overlay(
+    base_rgb: np.ndarray,
+    mask_2d: np.ndarray,
+    df: Optional[pd.DataFrame],
+    visibility: Optional[dict[str, bool]] = None,
+    show_unclassified: bool = True,
+    isolate_unclassified: bool = False,
+    shape_opacity: float = 0.35,
+    unclassified_opacity: float = 0.42,
+    draw_edges: bool = True,
+    exclude_ids: Optional[set[int]] = None,
+    outline_only_spheres: bool = False,
+) -> np.ndarray:
+    """
+    Vectorized O(H*W) Self-Shaping Emulsion overlay renderer using NumPy LUTs.
+
+    Eliminates per-class ``np.isin`` and ``cv2.findContours`` passes so images
+    with 10,000+ objects render fills and crisp 4-neighbor boundaries in ~15 ms.
+    """
+    out = np.array(base_rgb, dtype=np.uint8, copy=True)
+    if out.ndim == 2:
+        out = cv2.cvtColor(out, cv2.COLOR_GRAY2RGB)
+    elif out.shape[2] == 4:
+        out = out[:, :, :3].copy()
+
+    if (
+        mask_2d is None
+        or not isinstance(mask_2d, np.ndarray)
+        or mask_2d.size == 0
+        or df is None
+        or df.empty
+        or "id" not in df.columns
+        or "phase_class" not in df.columns
+    ):
+        return out
+
+    m2d = mask_2d.squeeze() if mask_2d.ndim == 3 else mask_2d
+    if m2d.shape[:2] != out.shape[:2]:
+        return out
+    if not np.issubdtype(m2d.dtype, np.integer):
+        m2d = m2d.astype(np.int32, copy=False)
+
+    max_id = int(m2d.max()) if m2d.size else 0
+    if max_id <= 0:
+        return out
+
+    color_lut = np.zeros((max_id + 1, 3), dtype=np.float32)
+    edge_lut = np.zeros((max_id + 1, 3), dtype=np.uint8)
+    alpha_lut = np.zeros(max_id + 1, dtype=np.float32)
+    visible_lut = np.zeros(max_id + 1, dtype=bool)
+
+    ids = pd.to_numeric(df["id"], errors="coerce").fillna(-1).to_numpy(dtype=np.int64)
+    phases = df["phase_class"].astype(str).str.lower().to_numpy()
+    valid_row = (ids > 0) & (ids <= max_id) & (phases != "size_filtered")
+    if "size_filtered" in df.columns:
+        valid_row &= ~df["size_filtered"].fillna(False).to_numpy(dtype=bool)
+    if "excluded" in df.columns:
+        valid_row &= ~df["excluded"].fillna(False).to_numpy(dtype=bool)
+    if exclude_ids:
+        valid_row &= ~np.isin(ids, list(exclude_ids))
+
+    vis_map = dict(visibility) if isinstance(visibility, dict) else {}
+    s_alpha = float(np.clip(shape_opacity, 0.0, 1.0))
+    u_alpha = float(np.clip(unclassified_opacity, 0.0, 1.0))
+
+    if bool(show_unclassified):
+        u_mask = valid_row & (phases == "unclassified")
+        u_ids = ids[u_mask]
+        if u_ids.size:
+            color_lut[u_ids] = np.asarray(SELF_SHAPING_UNCLASSIFIED_RGB, dtype=np.float32)
+            edge_lut[u_ids] = np.asarray(SELF_SHAPING_UNCLASSIFIED_EDGE_RGB, dtype=np.uint8)
+            alpha_lut[u_ids] = u_alpha
+            visible_lut[u_ids] = True
+
+    for shape_key, fill_rgb in SELF_SHAPING_RGB.items():
+        if isolate_unclassified:
+            continue
+        if not bool(vis_map.get(shape_key, True)):
+            continue
+        cls_mask = valid_row & (phases == shape_key)
+        cls_ids = ids[cls_mask]
+        if cls_ids.size:
+            color_lut[cls_ids] = np.asarray(fill_rgb, dtype=np.float32)
+            edge_lut[cls_ids] = np.asarray(SELF_SHAPING_EDGE_RGB[shape_key], dtype=np.uint8)
+            alpha_lut[cls_ids] = (
+                0.0 if (shape_key == "sphere" and bool(outline_only_spheres)) else s_alpha
+            )
+            visible_lut[cls_ids] = True
+
+    clipped_mask = np.where((m2d > 0) & (m2d <= max_id), m2d, 0)
+    vis_fg = (clipped_mask > 0) & visible_lut[clipped_mask]
+    if not np.any(vis_fg):
+        return out
+
+    m_vis = clipped_mask[vis_fg]
+    alphas = alpha_lut[m_vis]
+    if np.any(alphas > 0.0):
+        fg_rgb = out[vis_fg].astype(np.float32)
+        c_rgb = color_lut[m_vis]
+        a_col = alphas[:, None]
+        out[vis_fg] = np.clip(fg_rgb * (1.0 - a_col) + c_rgb * a_col, 0.0, 255.0).astype(
+            np.uint8
+        )
+
+    if draw_edges:
+        bnd = np.zeros(m2d.shape[:2], dtype=bool)
+        bnd[1:, :] |= m2d[1:, :] != m2d[:-1, :]
+        bnd[:-1, :] |= m2d[:-1, :] != m2d[1:, :]
+        bnd[:, 1:] |= m2d[:, 1:] != m2d[:, :-1]
+        bnd[:, :-1] |= m2d[:, :-1] != m2d[:, 1:]
+        bnd &= vis_fg
+        if np.any(bnd):
+            out[bnd] = edge_lut[clipped_mask[bnd]]
+
+    return out
+
+
 def create_mask_overlay(
     image: np.ndarray,
     masks: np.ndarray,
@@ -1392,6 +1667,9 @@ def create_mask_overlay(
     show_labels: bool = True,
     ads_particles_df: Optional[pd.DataFrame] = None,
     is_clsm_mode: bool = False,
+    self_shaping_visibility: Optional[dict] = None,
+    is_self_shaping_mode: bool = False,
+    outline_only_spheres: bool = False,
     **kwargs,
 ) -> np.ndarray:
     """
@@ -1510,12 +1788,23 @@ def create_mask_overlay(
     )
     _has_silica = bool(_phase_lower.eq("silica").any()) if _phase_lower is not None else False
     silica_active = bool(is_clsm_mode or _has_silica)
+    _has_self_shaping = (
+        bool(_phase_lower.isin(list(SELF_SHAPING_RGB.keys())).any())
+        if _phase_lower is not None
+        else False
+    )
+    self_shaping_active = bool(
+        is_self_shaping_mode or _has_self_shaping or self_shaping_visibility is not None
+    )
 
     FAT_COLOR = (255, 165, 0)        # Orange for fat particles
     AIR_COLOR = (0, 191, 255)        # Deep sky blue for air bubbles
-    UNCLASS_COLOR = (
-        CLSM_UNCLASSIFIED_RGB if silica_active else (50, 205, 50)
-    )  # lemon-yellow (CLSM) / lime green (SEM)
+    if self_shaping_active:
+        UNCLASS_COLOR = SELF_SHAPING_UNCLASSIFIED_RGB
+    elif silica_active:
+        UNCLASS_COLOR = CLSM_UNCLASSIFIED_RGB
+    else:
+        UNCLASS_COLOR = (50, 205, 50)  # lime green (SEM / standard Light)
     SILICA_COLOR = CLSM_SILICA_FILL_RGB        # Vivid sky-cyan / azure sphere fill
     SILICA_EDGE_COLOR = CLSM_SILICA_EDGE_RGB   # Crisp bright ice-blue sphere boundary
     SILICA_INTER_EDGE_COLOR = CLSM_SILICA_INTER_EDGE_RGB  # soft seam between spheres
@@ -1606,7 +1895,38 @@ def create_mask_overlay(
     # 1. Render unclassified (auto + manual) first as base underlay
     unclass_mask_series = df["phase_class"].astype(str).str.lower() == "unclassified"
     unclass_ids = df.loc[unclass_mask_series, "id"].tolist() if show_unclassified else []
-    if unclass_ids:
+    manual_id_set = {
+        int(mp["id"])
+        for mp in (manual_polygons or [])
+        if isinstance(mp, dict) and mp.get("id") is not None
+    }
+    if self_shaping_active:
+        ss_opacity = float(np.clip(fat_opacity, 0.0, 1.0)) if float(fat_opacity) > 0.0 else 0.0
+        ss_vis_effective = {
+            k: (
+                bool(self_shaping_visibility.get(k, True))
+                if isinstance(self_shaping_visibility, dict)
+                else bool(show_fat)
+            )
+            and (ss_opacity > 0.0 or (k == "sphere" and bool(outline_only_spheres)))
+            for k in ("sphere", "triangle", "rod", "quadrilateral", "polygon")
+        }
+        blended = render_self_shaping_lut_overlay(
+            base_rgb=blended,
+            mask_2d=mask_2d,
+            df=df,
+            visibility=ss_vis_effective,
+            show_unclassified=bool(show_unclassified),
+            isolate_unclassified=False,
+            shape_opacity=ss_opacity,
+            unclassified_opacity=0.42,
+            draw_edges=True,
+            exclude_ids=manual_id_set,
+            outline_only_spheres=bool(outline_only_spheres),
+        )
+        if show_unclassified:
+            _draw_manual_for_phase("Unclassified", UNCLASS_COLOR, 0.42)
+    elif unclass_ids:
         unclass_mask = np.isin(mask_2d, unclass_ids)
         if air_masks is not None:
             air_m2d = air_masks.squeeze() if air_masks.ndim == 3 else air_masks
@@ -1699,6 +2019,21 @@ def create_mask_overlay(
         # Manual polygons of this phase are drawn in the SAME Z-order pass
         _draw_manual_for_phase(phase, phase_color, phase_opacity)
 
+    # 2a-bis. Self-Shaping Emulsion (5 Geometric Shape Classes — manual polygons;
+    #         auto objects already rendered in vectorized O(H*W) pass above)
+    if self_shaping_active and (float(fat_opacity) > 0.0 or outline_only_spheres) and manual_polygons:
+        ss_opacity = float(np.clip(fat_opacity, 0.0, 1.0))
+        for shape_key in ("sphere", "triangle", "rod", "quadrilateral", "polygon"):
+            is_vis = (
+                bool(self_shaping_visibility.get(shape_key, True))
+                if isinstance(self_shaping_visibility, dict)
+                else bool(show_fat)
+            )
+            if not is_vis:
+                continue
+            man_op = 0.0 if (shape_key == "sphere" and bool(outline_only_spheres)) else ss_opacity
+            _draw_manual_for_phase(shape_key, SELF_SHAPING_RGB[shape_key], man_op)
+
     # 2b. Render adsorbed_fat (adsorbed globules inside bubble craters)
     # Rendered with the warm honey-gold ADSORBED_COLOR (230, 175, 0) defined above:
     # interior crater globules only — corona ids are peeled off for the lemon-yellow 2c pass.
@@ -1782,34 +2117,61 @@ def create_mask_overlay(
 
     # 3. Draw particle ID numbers in the same Z-order (top phase labels last = on top)
     if show_labels:
-        if unclass_ids:
-            unclass_df = df[unclass_mask_series]
-            for _, row in unclass_df.iterrows():
-                centroid_x = row.get("centroid_x")
-                centroid_y = row.get("centroid_y")
-                if pd.isna(centroid_x) or pd.isna(centroid_y):
-                    continue
-                cx, cy = float(centroid_x), float(centroid_y)
-                if not (0 <= cx < rgb.shape[1] and 0 <= cy < rgb.shape[0]):
-                    continue
-                _draw_id_label(cx, cy, int(row["id"]))
+        if self_shaping_active and _phase_lower is not None:
+            vis_phases: list[str] = ["unclassified"] if show_unclassified else []
+            for shape_key in ("sphere", "triangle", "rod", "quadrilateral", "polygon"):
+                is_vis = (
+                    bool(self_shaping_visibility.get(shape_key, True))
+                    if isinstance(self_shaping_visibility, dict)
+                    else bool(show_fat)
+                )
+                if is_vis:
+                    vis_phases.append(shape_key)
+            if vis_phases:
+                ss_lbl_df = df[_phase_lower.isin(vis_phases)]
+                if len(ss_lbl_df) > 800:
+                    manual_lbl_df = ss_lbl_df[ss_lbl_df["id"].isin(manual_id_set)]
+                    auto_lbl_df = ss_lbl_df[~ss_lbl_df["id"].isin(manual_id_set)]
+                    if "area_um2" in auto_lbl_df.columns:
+                        auto_lbl_df = auto_lbl_df.nlargest(400, "area_um2")
+                    else:
+                        auto_lbl_df = auto_lbl_df.head(400)
+                    ss_lbl_df = pd.concat([auto_lbl_df, manual_lbl_df], ignore_index=True)
+                for row in ss_lbl_df[["id", "centroid_x", "centroid_y"]].itertuples(index=False):
+                    if pd.isna(row.centroid_x) or pd.isna(row.centroid_y):
+                        continue
+                    cx, cy = float(row.centroid_x), float(row.centroid_y)
+                    if 0 <= cx < rgb.shape[1] and 0 <= cy < rgb.shape[0]:
+                        _draw_id_label(cx, cy, int(row.id))
+        else:
+            if unclass_ids:
+                unclass_df = df[unclass_mask_series]
+                for _, row in unclass_df.iterrows():
+                    centroid_x = row.get("centroid_x")
+                    centroid_y = row.get("centroid_y")
+                    if pd.isna(centroid_x) or pd.isna(centroid_y):
+                        continue
+                    cx, cy = float(centroid_x), float(centroid_y)
+                    if not (0 <= cx < rgb.shape[1] and 0 <= cy < rgb.shape[0]):
+                        continue
+                    _draw_id_label(cx, cy, int(row["id"]))
 
-        for phase in phase_sequence:
-            if phase == "air_bubbles" and not show_air:
-                continue
-            if phase == "fat_particles" and not show_fat:
-                continue
+            for phase in phase_sequence:
+                if phase == "air_bubbles" and not show_air:
+                    continue
+                if phase == "fat_particles" and not show_fat:
+                    continue
 
-            phase_df = df[df["phase_class"] == phase]
-            for _, row in phase_df.iterrows():
-                centroid_x = row.get("centroid_x")
-                centroid_y = row.get("centroid_y")
-                if pd.isna(centroid_x) or pd.isna(centroid_y):
-                    continue
-                cx, cy = float(centroid_x), float(centroid_y)
-                if not (0 <= cx < rgb.shape[1] and 0 <= cy < rgb.shape[0]):
-                    continue
-                _draw_id_label(cx, cy, int(row["id"]))
+                phase_df = df[df["phase_class"] == phase]
+                for _, row in phase_df.iterrows():
+                    centroid_x = row.get("centroid_x")
+                    centroid_y = row.get("centroid_y")
+                    if pd.isna(centroid_x) or pd.isna(centroid_y):
+                        continue
+                    cx, cy = float(centroid_x), float(centroid_y)
+                    if not (0 <= cx < rgb.shape[1] and 0 <= cy < rgb.shape[0]):
+                        continue
+                    _draw_id_label(cx, cy, int(row["id"]))
 
         # Draw labels for adsorbed_fat / corona_fat objects when their layer is enabled
         if show_adsorbed or show_corona:
@@ -2770,6 +3132,394 @@ def render_coalescence_network_overlay(
                 cv2.circle(rgb, point, 2, (235, 245, 255), -1, lineType=cv2.LINE_AA)
 
     return rgb
+
+
+_SINGLE_CROP_SLICE_CACHE: Tuple[Any, Any, int] = (None, None, 0)
+
+
+def _get_cached_crop_slices(mask: Optional[np.ndarray]) -> Tuple[Optional[np.ndarray], Optional[list], int]:
+    """Return cached ``(mask_int32, find_objects_slices, max_label)`` keyed by object identity."""
+    global _SINGLE_CROP_SLICE_CACHE
+    if mask is None or not isinstance(mask, np.ndarray) or mask.size == 0:
+        return None, None, 0
+    if _SINGLE_CROP_SLICE_CACHE[0] is mask:
+        m_int, slices = _SINGLE_CROP_SLICE_CACHE[1]
+        return m_int, slices, int(_SINGLE_CROP_SLICE_CACHE[2])
+    m2d = mask.squeeze() if mask.ndim == 3 else mask
+    if m2d.ndim != 2:
+        return None, None, 0
+    m_int = m2d if np.issubdtype(m2d.dtype, np.integer) else m2d.astype(np.int32)
+    max_lbl = int(m_int.max()) if m_int.size else 0
+    slices = find_objects(m_int) if max_lbl > 0 else []
+    _SINGLE_CROP_SLICE_CACHE = (mask, (m_int, slices), max_lbl)
+    return m_int, slices, max_lbl
+
+
+def _apply_crop_overlay(
+    tile_img: np.ndarray,
+    tile_msk: np.ndarray,
+    fill_rgb: Tuple[int, int, int],
+    edge_rgb: Tuple[int, int, int],
+    overlay_mode: str = "fill_and_outline",
+) -> np.ndarray:
+    """Apply ``fill_and_outline``, ``outline_only``, or ``raw`` overlay to a tile."""
+    om = str(overlay_mode or "fill_and_outline").strip().lower()
+    if om == "raw" or not np.any(tile_msk > 0):
+        return tile_img
+    if om != "outline_only":
+        fg = tile_msk > 0
+        tile_img[fg] = np.clip(
+            tile_img[fg].astype(np.float32) * 0.86
+            + np.asarray(fill_rgb, dtype=np.float32) * 0.14,
+            0,
+            255,
+        ).astype(np.uint8)
+    cnts_t, _ = cv2.findContours(tile_msk, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if cnts_t:
+        cv2.drawContours(tile_img, cnts_t, -1, fill_rgb, 2, lineType=cv2.LINE_AA)
+        cv2.drawContours(tile_img, cnts_t, -1, edge_rgb, 1, lineType=cv2.LINE_AA)
+    return tile_img
+
+
+def render_single_particle_crop(
+    raw_img: np.ndarray,
+    mask: Optional[np.ndarray],
+    pid: int,
+    phase_class: str = "Unclassified",
+    crop_size: int = 140,
+    pad_ratio: float = 0.45,
+    slices: Optional[list] = None,
+    manual_polygons: Optional[list] = None,
+    fallback_centroid: Optional[Tuple[float, float]] = None,
+    overlay_mode: str = "fill_and_outline",
+) -> np.ndarray:
+    """
+    Extract a padded square RGB thumbnail for a single particle ``pid``.
+
+    Operates strictly inside tight ``find_objects`` bounding boxes (never
+    converting the full micrograph or scanning the full mask per call) and draws
+    the crisp colored contour of the segmented region.
+    """
+    out_side = max(48, int(crop_size))
+    if raw_img is None or not isinstance(raw_img, np.ndarray) or raw_img.size == 0:
+        return np.full((out_side, out_side, 3), 24, dtype=np.uint8)
+
+    h_img, w_img = raw_img.shape[:2]
+    pid_i = int(pid)
+    p_cls = str(phase_class or "Unclassified").strip().lower()
+    fill_rgb = SELF_SHAPING_RGB.get(p_cls, SELF_SHAPING_UNCLASSIFIED_RGB)
+    edge_rgb = SELF_SHAPING_EDGE_RGB.get(p_cls, SELF_SHAPING_UNCLASSIFIED_EDGE_RGB)
+
+    m_int: Optional[np.ndarray] = None
+    active_slices = slices
+    max_lbl = 0
+    if isinstance(mask, np.ndarray) and mask.size > 0:
+        if active_slices is None:
+            m_int, active_slices, max_lbl = _get_cached_crop_slices(mask)
+        else:
+            m2d = mask.squeeze() if mask.ndim == 3 else mask
+            if m2d.shape[:2] == (h_img, w_img):
+                m_int = m2d if np.issubdtype(m2d.dtype, np.integer) else m2d.astype(np.int32)
+                max_lbl = int(len(active_slices))
+
+    sl = None
+    if active_slices is not None and 0 < pid_i <= len(active_slices):
+        sl = active_slices[pid_i - 1]
+
+    poly_pts = None
+    for mp in manual_polygons or ():
+        if not isinstance(mp, dict):
+            continue
+        try:
+            if int(mp.get("id")) == pid_i and mp.get("points") is not None:
+                pts_arr = np.asarray(mp.get("points"), dtype=np.float32)
+                if pts_arr.ndim == 2 and pts_arr.shape[0] >= 3:
+                    poly_pts = pts_arr[:, :2]
+                break
+        except (TypeError, ValueError):
+            continue
+
+    if sl is not None:
+        y0, y1 = int(sl[0].start), int(sl[0].stop)
+        x0, x1 = int(sl[1].start), int(sl[1].stop)
+        bw, bh = max(x1 - x0, 1), max(y1 - y0, 1)
+        cx_c = 0.5 * (x0 + x1)
+        cy_c = 0.5 * (y0 + y1)
+    elif poly_pts is not None:
+        min_xy = poly_pts.min(axis=0)
+        max_xy = poly_pts.max(axis=0)
+        bw = max(int(math.ceil(max_xy[0] - min_xy[0])), 1)
+        bh = max(int(math.ceil(max_xy[1] - min_xy[1])), 1)
+        cx_c = float(0.5 * (min_xy[0] + max_xy[0]))
+        cy_c = float(0.5 * (min_xy[1] + max_xy[1]))
+    elif fallback_centroid is not None:
+        cx_c, cy_c = float(fallback_centroid[0]), float(fallback_centroid[1])
+        bw, bh = 28, 28
+    else:
+        cx_c, cy_c = w_img * 0.5, h_img * 0.5
+        bw, bh = 28, 28
+
+    side = max(int(round(max(bw, bh) * (1.0 + 2.0 * float(pad_ratio)))) + 10, 32)
+    half = side // 2
+    ry0 = int(round(cy_c)) - half
+    rx0 = int(round(cx_c)) - half
+    ry1 = ry0 + side
+    rx1 = rx0 + side
+
+    pad_t = max(0, -ry0)
+    pad_l = max(0, -rx0)
+    pad_b = max(0, ry1 - h_img)
+    pad_r = max(0, rx1 - w_img)
+
+    sy0 = max(0, ry0)
+    sy1 = min(h_img, ry1)
+    sx0 = max(0, rx0)
+    sx1 = min(w_img, rx1)
+    if sy1 <= sy0 or sx1 <= sx0:
+        return np.full((out_side, out_side, 3), 24, dtype=np.uint8)
+
+    crop_rgb = _ensure_rgb_uint8(raw_img[sy0:sy1, sx0:sx1])
+    if pad_t or pad_b or pad_l or pad_r:
+        crop_rgb = cv2.copyMakeBorder(
+            crop_rgb, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REPLICATE
+        )
+
+    local_mask = np.zeros((crop_rgb.shape[0], crop_rgb.shape[1]), dtype=np.uint8)
+    if m_int is not None and 0 < pid_i <= max_lbl and sl is not None:
+        sub_m = (m_int[sy0:sy1, sx0:sx1] == pid_i).astype(np.uint8)
+        if pad_t or pad_b or pad_l or pad_r:
+            sub_m = cv2.copyMakeBorder(
+                sub_m, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_CONSTANT, value=0
+            )
+        local_mask = sub_m
+    elif poly_pts is not None:
+        shifted = np.round(poly_pts - np.array([[rx0, ry0]], dtype=np.float32)).astype(np.int32)
+        cv2.fillPoly(local_mask, [shifted], 1)
+
+    interp_img = cv2.INTER_AREA if side > out_side else cv2.INTER_CUBIC
+    tile_img = cv2.resize(crop_rgb, (out_side, out_side), interpolation=interp_img)
+    tile_msk = cv2.resize(local_mask, (out_side, out_side), interpolation=cv2.INTER_NEAREST)
+
+    return _apply_crop_overlay(
+        tile_img=tile_img,
+        tile_msk=tile_msk,
+        fill_rgb=fill_rgb,
+        edge_rgb=edge_rgb,
+        overlay_mode=overlay_mode,
+    )
+
+
+def render_shape_qc_contact_sheet(
+    raw_img: np.ndarray,
+    mask: Optional[np.ndarray],
+    df: pd.DataFrame,
+    target_class: str = "triangle",
+    max_items: int = 24,
+    cols: int = 6,
+    manual_polygons: Optional[list] = None,
+    tile_px: int = 144,
+    overlay_mode: str = "fill_and_outline",
+) -> Optional[np.ndarray]:
+    """
+    Build a high-speed composite visual QC contact sheet of padded particle crops.
+
+    Extracts up to ``max_items`` particles for ``target_class`` (supports
+    ``"triangle"``, ``"rod"``, ``"quadrilateral"``, ``"polygon"``, ``"sphere"``,
+    ``"Unclassified"``, or ``"Lowest Confidence"``), outlines each particle in
+    its Self-Shaping class color, stamps ``#ID | d_eq µm | Conf%`` on a header
+    banner, and returns ONE combined uint8 RGB image for fast Streamlit rendering.
+    """
+    if (
+        raw_img is None
+        or not isinstance(raw_img, np.ndarray)
+        or raw_img.size == 0
+        or df is None
+        or df.empty
+        or "id" not in df.columns
+        or "phase_class" not in df.columns
+    ):
+        return None
+
+    rgb = _ensure_rgb_uint8(raw_img)
+    h_img, w_img = rgb.shape[:2]
+
+    tc_norm = str(target_class or "").lower()
+    work = df.copy()
+    if "size_filtered" in work.columns:
+        work = work[~work["size_filtered"].fillna(False).astype(bool)]
+    if "excluded" in work.columns:
+        work = work[~work["excluded"].fillna(False).astype(bool)]
+    phases_l = work["phase_class"].astype(str).str.lower()
+    work = work[phases_l != "size_filtered"].copy()
+    phases_l = work["phase_class"].astype(str).str.lower()
+
+    if "lowest" in tc_norm or "conf" in tc_norm:
+        in_ss = phases_l.isin(list(SELF_SHAPING_RGB.keys()))
+        subset = work[in_ss].copy() if bool(in_ss.any()) else work.copy()
+        if "shape_confidence" in subset.columns:
+            sort_cols = ["shape_confidence", "area_um2"] if "area_um2" in subset.columns else ["shape_confidence"]
+            sort_asc = [True, False] if "area_um2" in subset.columns else [True]
+            subset = subset.sort_values(by=sort_cols, ascending=sort_asc)
+    elif "unclassified" in tc_norm:
+        subset = work[phases_l == "unclassified"].copy()
+        if "area_um2" in subset.columns:
+            subset = subset.sort_values(by="area_um2", ascending=False)
+    else:
+        matched_key = None
+        for sk in ("triangle", "rod", "quadrilateral", "polygon", "sphere"):
+            if sk in tc_norm:
+                matched_key = sk
+                break
+        if matched_key is None:
+            matched_key = "triangle"
+        subset = work[phases_l == matched_key].copy()
+        if "area_um2" in subset.columns:
+            subset = subset.sort_values(by="area_um2", ascending=False)
+
+    subset = subset.head(max(1, int(max_items))).reset_index(drop=True)
+    if subset.empty:
+        return None
+
+    mask_int = None
+    slices = None
+    max_lbl = 0
+    if isinstance(mask, np.ndarray) and mask.size > 0:
+        m2d = mask.squeeze() if mask.ndim == 3 else mask
+        if m2d.shape[:2] == (h_img, w_img):
+            mask_int = m2d if np.issubdtype(m2d.dtype, np.integer) else m2d.astype(np.int32)
+            max_lbl = int(mask_int.max()) if mask_int.size else 0
+            if max_lbl > 0:
+                slices = find_objects(mask_int)
+
+    manual_poly_map: dict[int, np.ndarray] = {}
+    for mp in manual_polygons or []:
+        if not isinstance(mp, dict):
+            continue
+        try:
+            pid = int(mp.get("id"))
+            pts = np.asarray(mp.get("points"), dtype=np.float32)
+            if pts.ndim == 2 and pts.shape[0] >= 3:
+                manual_poly_map[pid] = pts[:, :2]
+        except (TypeError, ValueError):
+            continue
+
+    tile_w = max(96, int(tile_px))
+    banner_h = 22
+    gap = 4
+    n_items = len(subset)
+    n_cols = max(1, min(int(cols), n_items))
+    n_rows = int(math.ceil(float(n_items) / float(n_cols)))
+    cell_h = tile_w + banner_h
+    grid_h = n_rows * cell_h + max(0, n_rows - 1) * gap + 8
+    grid_w = n_cols * tile_w + max(0, n_cols - 1) * gap + 8
+    sheet = np.full((grid_h, grid_w, 3), 24, dtype=np.uint8)
+
+    banner_labels: list[Tuple[int, int, str, Tuple[int, int, int]]] = []
+
+    for idx_row, row in subset.iterrows():
+        pid = int(row["id"])
+        p_cls = str(row["phase_class"]).lower()
+        fill_rgb = SELF_SHAPING_RGB.get(p_cls, SELF_SHAPING_UNCLASSIFIED_RGB)
+        edge_rgb = SELF_SHAPING_EDGE_RGB.get(p_cls, SELF_SHAPING_UNCLASSIFIED_EDGE_RGB)
+
+        sl = None
+        if slices is not None and 0 < pid <= len(slices):
+            sl = slices[pid - 1]
+
+        poly_pts = manual_poly_map.get(pid)
+        if sl is not None:
+            y0, y1 = int(sl[0].start), int(sl[0].stop)
+            x0, x1 = int(sl[1].start), int(sl[1].stop)
+            bw, bh = max(x1 - x0, 1), max(y1 - y0, 1)
+            cx_c = 0.5 * (x0 + x1)
+            cy_c = 0.5 * (y0 + y1)
+        elif poly_pts is not None:
+            min_xy = poly_pts.min(axis=0)
+            max_xy = poly_pts.max(axis=0)
+            bw = max(int(math.ceil(max_xy[0] - min_xy[0])), 1)
+            bh = max(int(math.ceil(max_xy[1] - min_xy[1])), 1)
+            cx_c = float(0.5 * (min_xy[0] + max_xy[0]))
+            cy_c = float(0.5 * (min_xy[1] + max_xy[1]))
+        else:
+            cx_c = float(row.get("centroid_x", w_img * 0.5))
+            cy_c = float(row.get("centroid_y", h_img * 0.5))
+            bw, bh = 24, 24
+
+        side = max(int(round(max(bw, bh) * 1.75)) + 12, 36)
+        half = side // 2
+        ry0 = int(round(cy_c)) - half
+        rx0 = int(round(cx_c)) - half
+        ry1 = ry0 + side
+        rx1 = rx0 + side
+
+        pad_t = max(0, -ry0)
+        pad_l = max(0, -rx0)
+        pad_b = max(0, ry1 - h_img)
+        pad_r = max(0, rx1 - w_img)
+
+        sy0 = max(0, ry0)
+        sy1 = min(h_img, ry1)
+        sx0 = max(0, rx0)
+        sx1 = min(w_img, rx1)
+        crop_rgb = rgb[sy0:sy1, sx0:sx1]
+        if pad_t or pad_b or pad_l or pad_r:
+            crop_rgb = cv2.copyMakeBorder(
+                crop_rgb, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REPLICATE
+            )
+
+        local_mask = np.zeros((crop_rgb.shape[0], crop_rgb.shape[1]), dtype=np.uint8)
+        if mask_int is not None and 0 < pid <= max_lbl:
+            sub_m = (mask_int[sy0:sy1, sx0:sx1] == pid).astype(np.uint8)
+            if pad_t or pad_b or pad_l or pad_r:
+                sub_m = cv2.copyMakeBorder(
+                    sub_m, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_CONSTANT, value=0
+                )
+            local_mask = sub_m
+        elif poly_pts is not None:
+            shifted = np.round(poly_pts - np.array([[rx0, ry0]], dtype=np.float32)).astype(np.int32)
+            cv2.fillPoly(local_mask, [shifted], 1)
+
+        interp_img = cv2.INTER_AREA if side > tile_w else cv2.INTER_CUBIC
+        tile_img = cv2.resize(crop_rgb, (tile_w, tile_w), interpolation=interp_img)
+        tile_msk = cv2.resize(local_mask, (tile_w, tile_w), interpolation=cv2.INTER_NEAREST)
+
+        tile_img = _apply_crop_overlay(
+            tile_img=tile_img,
+            tile_msk=tile_msk,
+            fill_rgb=fill_rgb,
+            edge_rgb=edge_rgb,
+            overlay_mode=overlay_mode,
+        )
+
+        r_idx = idx_row // n_cols
+        c_idx = idx_row % n_cols
+        gy = 4 + r_idx * (cell_h + gap)
+        gx = 4 + c_idx * (tile_w + gap)
+        sheet[gy : gy + banner_h, gx : gx + tile_w] = np.array([28, 32, 44], dtype=np.uint8)
+        sheet[gy + banner_h : gy + cell_h, gx : gx + tile_w] = tile_img
+        sheet[gy + banner_h - 2 : gy + banner_h, gx : gx + tile_w] = np.asarray(
+            fill_rgb, dtype=np.uint8
+        )
+
+        d_eq = float(row.get("diameter_um", 0.0)) if pd.notna(row.get("diameter_um")) else 0.0
+        conf_v = row.get("shape_confidence", np.nan)
+        conf_str = f" {float(conf_v):.0f}%" if pd.notna(conf_v) else ""
+        lbl = f"#{pid} | {d_eq:.1f} um{conf_str}"
+        banner_labels.append((gx + 4, gy + 4, lbl, fill_rgb))
+
+    for tx, ty, lbl, _clr in banner_labels:
+        safe_lbl = lbl.replace("µ", "u").replace("μ", "u")
+        cv2.putText(
+            sheet,
+            safe_lbl,
+            (tx, ty + 12),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.36,
+            (242, 245, 250),
+            1,
+            lineType=cv2.LINE_AA,
+        )
+    return sheet
 
 
 def burn_in_scale_bar(

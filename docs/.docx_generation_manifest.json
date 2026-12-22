@@ -1,0 +1,48 @@
+{
+  "documents": {
+    "Methodology_CLSM.docx": {
+      "docx_sha256": "4d7c18f02ce17eed0e7e4f05226a13c37c95ef8499c489d9de8af658a0b537fe",
+      "generated_at": "2026-12-22T15:12:04Z",
+      "generator": "phasepix-omml/2.0",
+      "markdown": "Methodology_CLSM.md",
+      "markdown_sha256": "5e207ef5a65a2b589b8e832bc4103c5b0dc311e55340a5e30c7e3a05b8863c4c"
+    },
+    "Methodology_Light.docx": {
+      "docx_sha256": "09596fa9500dcfedcd3a11f1f857a94a2a30cff93fd44b5f95ae15e7720c801b",
+      "generated_at": "2026-12-22T15:12:04Z",
+      "generator": "phasepix-omml/2.0",
+      "markdown": "Methodology_Light.md",
+      "markdown_sha256": "90bfb3d4d9fcd643fbdb023bd9ca9374ecad221ffe16bbe759fe6cacfb884613"
+    },
+    "Methodology_SEM.docx": {
+      "docx_sha256": "3b8ae670f83417dbc023ff3c88224d72f4bff586cdcb444c500b49a34c37e9e7",
+      "generated_at": "2026-12-22T15:12:04Z",
+      "generator": "phasepix-omml/2.0",
+      "markdown": "Methodology_SEM.md",
+      "markdown_sha256": "ad3fdd5d48f65da2d4cf13347e1b9268bacf3b54e29a46fa63286103ac4f089e"
+    },
+    "SOP_CLSM.docx": {
+      "docx_sha256": "10a4ad31a438028888a7b14bc53076ffbf4a16eaf3c3393082bb40c1fe24ac5a",
+      "generated_at": "2026-12-22T15:12:04Z",
+      "generator": "phasepix-omml/2.0",
+      "markdown": "SOP_CLSM.md",
+      "markdown_sha256": "870fca0ab91c2ee10a102dcd13bd3be9faae691e71b6c05f803c9ffc2a8a9414"
+    },
+    "SOP_Light.docx": {
+      "docx_sha256": "0df8cd818b867d1c92819a921dbd2d09443917c68ba9024c4f83348232885ccf",
+      "generated_at": "2026-12-22T15:12:04Z",
+      "generator": "phasepix-omml/2.0",
+      "markdown": "SOP_Light.md",
+      "markdown_sha256": "3b82bd7899918f139a8bbd6d6f354a4a3f6b9d477feb311b2e363ec0fd8f7971"
+    },
+    "SOP_SEM.docx": {
+      "docx_sha256": "54a9cfa2bbbccbfefcee84e0b1d9497d8c7cb4087209cd022d0cc9f48a69fa49",
+      "generated_at": "2026-12-22T15:12:04Z",
+      "generator": "phasepix-omml/2.0",
+      "markdown": "SOP_SEM.md",
+      "markdown_sha256": "08fa544e94bced3fa4e1fcbde9cc9c306daf68f1f617bc4fd44f978132e29c9f"
+    }
+  },
+  "generated_by": "PhasePix Documentation Hub",
+  "note": "Entries list the SHA-256 of every Word file PhasePix generated from its Markdown twin. A .docx whose hash differs from the recorded value was edited or replaced by a human and is never overwritten."
+}

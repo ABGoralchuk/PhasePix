@@ -211,7 +211,7 @@ doublets without inventing particles in genuinely non-spherical debris.
 - $\Delta_{\text{seed}}$ — enforced minimum distance between two watershed
   seeds.
 
-### 5.4 Stage 4 — "Matryoshka" de-duplication
+### 5.4 Stage 4 — Nested-mask containment filtering
 
 Candidate masks are sorted by descending area and a candidate is rejected when
 more than 90 % of its hole-filled footprint is already covered by an accepted

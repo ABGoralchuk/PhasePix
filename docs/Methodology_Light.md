@@ -3,8 +3,8 @@
 > **Document:** `docs/Methodology_Light.md` · **Downloadable Word twin:** `docs/Methodology_Light.docx`
 > **Companion procedure:** [`SOP_Light.md`](SOP_Light.md)
 > **Modality:** 💡 Light (transmitted-light / brightfield) Microscopy
-> **Dispersed system:** 🟧 Fat droplets — 💧 liquid or ❄️ crystallised
-> **Revision:** 2.0.1 · **Validated on build:** v2.0.0 and later
+> **Dispersed system:** Fat droplets — 💧 liquid, ❄️ crystallised, or 🔷 self-shaping (5 geometric classes)
+> **Revision:** 2.1.0 · **Validated on build:** v2.0.3 and later
 
 ## 1. 🎯 Purpose and Scope
 
@@ -267,7 +267,200 @@ A rising $\rho_{\text{coal}}$ together with a rising $D[4,3]$ is the signature o
 ongoing coalescence; a rising $D[4,3]$ at constant $\rho_{\text{coal}}$ indicates
 Ostwald ripening or a formulation change instead.
 
-## 9. 🎯 Uncertainty Propagation
+## 9. 🔷 Self-Shaping Emulsion: Hybrid Segmentation, 31-Descriptor Morphometry & Dual-Engine Classification
+
+Self-shaping cooling emulsions produce anisotropic, faceted droplets across five geometric classes (**🔵 Sphere**, **🟢 Triangle**, **🔴 Rod**, **🟠 Quadrilateral**, **🟣 Polygon**) plus **🟤 Unclassified**. Because vertex sharpness and straight facets carry the physical class signature, this profile uses a dedicated vertex-preserving extraction and classification pipeline separate from the liquid and crystallised fat modes.
+
+### 9.1 Hybrid Vertex-Preserving Segmentation
+
+Two complementary label streams are fused without crystal smoothing or Fourier contour rounding:
+
+1. **Stream A (Dark-Rim Geometric Extractor, OpenCV):** uneven brightfield illumination is flattened by dividing by a large Gaussian background estimate ($\sigma \approx \max(25, \min(H, W)/20)$), dark refractive rims are isolated with adaptive thresholding and morphological black-hat filtering, enclosed interiors are extracted via connected-component labeling, and hollow rings caused by microlens cores are repaired with tight-bounding-box hole filling (`binary_fill_holes` plus enclosed-core absorption). Non-convex background crevices are rejected unless they satisfy the concave-sided cooling triangle gate ($S \ge 0.58$, $T_{\text{hull}} \ge 0.80$, $R_{\text{hull}} \le 0.72$) or the thin-rod protection gate ($A_{\text{px}} \ge 45$, $AR_{\text{rot}} \ge 2.0$, $E_{\text{rect}} \ge 0.65$).
+2. **Stream B (Cellpose `cyto2` Small-Sphere Rescue):** inverted brightfield inference separates tightly packed small and medium spheres whose dark rims merge in Stream A, with the same fast hole-filling pass applied before fusion.
+3. **Priority Fusion & Nested-Mask Containment Filtering:** well-defined polygonal, elongated, and faceted masks from Stream A are placed first so neural inference never splits long rods or rounds sharp triangle corners. Stream B labels are accepted only when less than 35 % of their area overlaps already-placed Stream A masks. Final **nested-mask containment filtering** removes concentric duplicates before sequential re-indexing `1..N`.
+
+### 9.2 31 Scale- and Rotation-Invariant Descriptors
+
+All 31 ML features (`SHAPE_ML_FEATURES`) are computed strictly inside tight `scipy.ndimage.find_objects` bounding-box slices using exact external contours (`cv2.CHAIN_APPROX_NONE`). Raw size metrics ($d_{\text{eq}}$, $A$) are deliberately excluded so trained models generalize across droplet sizes and objective magnifications.
+
+#### Family 1 — Convex-Hull and Classical Geometry (11)
+
+$$
+S = \frac{A}{A_{\text{hull}}},
+\qquad
+\Phi = \frac{4\pi A}{P^2},
+\qquad
+\Phi_{\text{hull}} = \frac{4\pi A_{\text{hull}}}{P_{\text{hull}}^2},
+\qquad
+AR_{\text{rot}} = \frac{L_{\text{rot}}}{W_{\text{rot}}},
+\qquad
+E_{\text{rect}} = \frac{A}{L_{\text{rot}} W_{\text{rot}}},
+$$
+
+$$
+T_{\text{hull}} = \frac{A_{\text{hull}}}{A_{\text{tri}}},
+\qquad
+R_{\text{hull}} = \frac{A_{\text{hull}}}{L_{\text{rot}} W_{\text{rot}}},
+\qquad
+C_{\text{hull}} = \frac{A_{\text{hull}}}{\pi R_{\text{enc}}^2},
+\qquad
+\rho_{\text{io}} = \frac{r_{\text{in}}}{R_{\text{enc}}},
+\qquad
+\mathrm{CV}_R = \frac{\sigma_R}{\bar{R}}.
+$$
+
+**Purpose:** separate convex faceted particles from circles and elongated rods while remaining immune to discrete pixel-staircase inflation on small brightfield droplets.
+
+**Where:**
+
+- $A, P$ and $A_{\text{hull}}, P_{\text{hull}}$ — mask and convex-hull area and perimeter;
+- $L_{\text{rot}}, W_{\text{rot}}$ — major and minor sides of `cv2.minAreaRect`;
+- $A_{\text{tri}}$ — area of the minimum enclosing triangle (`cv2.minEnclosingTriangle`);
+- $R_{\text{enc}}$ — radius of the minimum enclosing circle (`cv2.minEnclosingCircle`);
+- $r_{\text{in}}$ — maximum interior Euclidean distance-transform radius;
+- $\sigma_R, \bar{R}$ — standard deviation and mean of centroid-to-contour radii;
+- $N_{\text{hull}}$ — convex-hull vertex count after Douglas–Peucker simplification ($\varepsilon = 0.03 P_{\text{hull}}$).
+
+#### Family 2 — Radial Fourier Harmonics (6)
+
+The contour radius profile $R(\theta)$ is resampled uniformly on 64 angular bins around the centroid via periodic linear interpolation, and the normalized discrete Fourier magnitudes are computed as:
+
+$$
+H_k = \frac{|\mathcal{F}_k(R(\theta))|}{|\mathcal{F}_0(R(\theta))|},
+\qquad
+k \in \{2, 3, 4, 5, 6, 8\},
+\qquad
+S_n = (n^2 - 1)\,H_n.
+$$
+
+**Purpose:** capture $n$-fold rotational symmetry directly (2-fold elongation, 3-fold triangularity, 4-fold squares/diamonds, 5/6/8-fold polygons) independently of particle orientation and size.
+
+**Where:**
+
+- $\mathcal{F}_k$ — $k$-th real-DFT harmonic coefficient of $R(\theta)$;
+- $\mathcal{F}_0$ — DC component proportional to mean radius;
+- $S_n$ — normalized symmetry index ($\approx 1$ for an ideal regular $n$-gon, $\approx 0$ for a circle; $S_8$ is evaluated only for $d_{\text{px}} \ge 24$).
+
+#### Family 3 — Log-Transformed Hu Invariant Moments (3)
+
+From the binary moments of each local object mask, the first three Hu invariants $h_m$ ($m \in \{1, 2, 3\}$) are compressed with a sign-preserving logarithm:
+
+$$
+\eta_m^{\log} = -\operatorname{sgn}(h_m)\,\log_{10}\!\left(\max(|h_m|,\,10^{-12})\right).
+$$
+
+**Purpose:** provide global translation-, scale-, and rotation-invariant mass-distribution cues complementary to boundary Fourier harmonics.
+
+**Where:**
+
+- $h_1, h_2, h_3$ — first three Hu moments from `cv2.HuMoments`;
+- $\eta_m^{\log}$ — dynamic-range-compressed invariants stored as `hu_log1`, `hu_log2`, `hu_log3`.
+
+#### Family 4 — Fine Polygon-Facet and Corner-Angle Descriptors (5)
+
+A fine Douglas–Peucker simplification ($\varepsilon = 0.015 P_{\text{hull}}$) produces a closed polygon of $N_{\text{fine}}$ vertices with normalized edge lengths sorted descending ($f_1 \ge f_2 \ge \cdots \ge f_{N_{\text{fine}}}$, $\sum f_j = 1$):
+
+$$
+F_3 = \sum_{j=1}^{3} f_j,
+\qquad
+F_4 = \sum_{j=1}^{4} f_j,
+\qquad
+\theta_{\max} = \max_i \arccos\!\left(\frac{\mathbf{v}_{i-1}\cdot\mathbf{v}_i}{\lVert\mathbf{v}_{i-1}\rVert\,\lVert\mathbf{v}_i\rVert}\right).
+$$
+
+**Purpose:** distinguish faceted polygons (hexagons, pentagons, octagons) from rounded droplets, quadrilaterals, and triangles by quantifying straight-edge concentration and sharpness of the strongest corner.
+
+**Where:**
+
+- $N_{\text{fine}}$ (`dp_verts_fine`) — vertex count of the fine hull approximation;
+- $f_1$ (`max_edge_frac`), $F_3$ (`top3_edge_frac`), $F_4$ (`top4_edge_frac`) — longest, top-3, and top-4 edge fractions;
+- $\theta_{\max}$ (`max_turn_deg`) — maximum exterior turning angle between consecutive edges (degrees).
+
+#### Family 5 — Brightfield Optical Contrast and Boundary Features (6)
+
+To separate bright-core, dark-rimmed droplets from silhouette-identical background pockets and edge fragments, the image-border contact fraction $f_{\text{border}}$ (fraction of contour pixels within 2 px of any frame edge) is paired with five optical features normalized by the robust global contrast span:
+
+$$
+\Delta I_{95-5} = \max\!\left(P_{95}(I) - P_5(I),\,8.0\right),
+$$
+
+$$
+z_{\text{int}} = \frac{\operatorname{median}(I_{\text{core}}) - \operatorname{median}(I)}{\Delta I_{95-5}},
+\qquad
+c_{\text{rim}} = \frac{\operatorname{median}(I_{\text{core}}) - \operatorname{mean}(I_{\text{outer}})}{\Delta I_{95-5}},
+$$
+
+$$
+\sigma_{\text{int}} = \frac{\operatorname{std}(I_{\text{mask}})}{\Delta I_{95-5}},
+\qquad
+g_{\text{edge}} = \frac{\operatorname{mean}(\lVert\nabla I\rVert_{\text{inner}})}{\Delta I_{95-5}},
+\qquad
+c_{\text{cr}} = \frac{\operatorname{median}(I_{\text{core}}) - \operatorname{median}(I_{\text{inner}})}{\Delta I_{95-5}}.
+$$
+
+**Purpose:** keep optical contrast features consistent across both sparse and densely packed micrographs; using $\Delta I_{95-5}$ instead of the interquartile range prevents sparse uniform backgrounds from inflating contrast values 3–4×.
+
+**Where:**
+
+- $I_{\text{core}}$ — 1 px eroded interior mask; $I_{\text{inner}}$ — 1 px inner boundary ring; $I_{\text{outer}}$ — 2 px outer refractive rim;
+- $\lVert\nabla I\rVert$ — 3×3 Sobel gradient magnitude field computed once per frame;
+- $P_{95}(I), P_5(I)$ — 95th and 5th intensity percentiles of the grayscale micrograph.
+
+### 9.3 Morphological Resolution Gate (8 px Floor)
+
+Below the optical shape-resolution floor ($d_{\text{px}} < 8.0$ in ML mode, or $d_{\text{px}} < d_{\min,\text{px}}$ in Zero-Shot mode), polygon corners cannot be resolved reliably. Rather than defaulting irregular fragments to `sphere`, sub-resolution objects follow a strict three-way gate:
+
+$$
+\text{label}_{\text{tiny}} =
+\begin{cases}
+\text{rod}, & \text{if } AR_{\text{rot}} \ge 2.0 \wedge S \ge 0.72,\\[2pt]
+\text{sphere}, & \text{if } AR_{\text{rot}} \le 1.38 \wedge \Phi_{\text{hull}} \ge 0.85 \wedge S \ge 0.82,\\[2pt]
+\text{Unclassified}, & \text{otherwise}.
+\end{cases}
+$$
+
+The Section 4 **Min Size Advisor** surfaces both the morphological floor ($8\,s$ µm) and the diffraction/sizing floor ($5\,s$ µm) so objects below $8$ px can be excluded consistently across an experimental series as `size_filtered` debris.
+
+### 9.4 Dual-Engine Classification
+
+#### Engine A — Zero-Shot Physics + FFT Classifier
+
+Objects passing global size bounds ($[d_{\min}, d_{\max}]$) and the solidity gate ($S \ge 0.82$, or the concave-triangle rescue $S \ge 0.66 \wedge \Phi \ge 0.28 \wedge N_{\text{hull}} \le 5 \wedge T_{\text{hull}} \ge 0.78 \wedge R_{\text{hull}} \le 0.72 \wedge H_3 \ge 0.028$) are scored competitively across all five shapes in $[0, 1]$:
+
+| Parameter | Default | Role |
+| --- | --- | --- |
+| `min_classify_px` | 13 px | Zero-shot anti-pixelation gate |
+| `min_solidity` | 0.82 | General convexity gate rejecting background gaps |
+| `rod_min_ar` | 2.15 | Minimum $AR_{\text{rot}}$ for rods (with $E_{\text{rect}} \ge 0.62$, $H_3 < 0.045$) |
+| `tri_min_triangularity` | 0.78 | Minimum $T_{\text{hull}}$ for triangles (with $H_3 \ge 0.028$, $R_{\text{hull}} \le 0.74$) |
+| `quad_min_rectangularity` | 0.80 | Box-quad gate (plus diamond gate requiring $N_{\text{hull}} = 4$, $S_4 \ge 0.62$) |
+| Polygon resolution gate | 22 px | Minimum $d_{\text{px}}$ for zero-shot pentagons/hexagons/octagons |
+| Minimum winning score | 0.22 | Scores below 0.22 are routed to `Unclassified` |
+
+#### Engine B — Few-Shot Soft-Voting ML Ensemble
+
+For high-accuracy batch series, a calibrated soft-voting ensemble (`shape_ml.py`) combines three complementary class-balanced learners, each preceded by median imputation (`SimpleImputer`):
+
+$$
+\hat{p}(c \mid \mathbf{x}) = \frac{1}{3}\!\left(p_{\text{ET}}(c \mid \mathbf{x}) + p_{\text{SVM}}(c \mid \mathbf{x}) + p_{\text{LR}}(c \mid \mathbf{x})\right).
+$$
+
+**Purpose:** blend non-linear tree boundaries, smooth kernel margins, and regularized linear planes so small multi-image training banks (~150–400 verified objects) generalize cleanly across temperatures and fields of view.
+
+**Where:**
+
+- $p_{\text{ET}}$ — `ExtraTreesClassifier` (350 trees, `min_samples_leaf=2`, balanced weights);
+- $p_{\text{SVM}}$ — `RobustScaler + SVC` (RBF kernel, $C = 6.0$, balanced weights, Platt probability scaling);
+- $p_{\text{LR}}$ — `StandardScaler + LogisticRegression` ($C = 2.0$, balanced weights, max 2000 iterations);
+- predicted class is $\arg\max_c \hat{p}(c \mid \mathbf{x})$ when $\max_c \hat{p}(c \mid \mathbf{x}) \ge \tau_{\text{conf}}$ (default $\tau_{\text{conf}} = 0.45$), and `Unclassified` otherwise.
+
+Models are validated with Stratified $k$-Fold Cross-Validation ($k = \min(5, \min_c n_c)$) reporting `Macro-F1`, `Balanced Accuracy`, per-class F1, confusion matrix, and an out-of-fold conflict audit table sorted by lowest true-label probability.
+
+### 9.5 Per-Class Granulometry
+
+For each geometric class, PhasePix reports object count ($n$), Count Share (%), Area Share (%), mean $d_{\text{eq}}$, median $D_{50}$, mean projected area, mean rotated length $L$ and width $W$, and mean $AR_{\text{rot}}$. Because surface- and volume-weighted moment diameters ($D[3,2]$, $D[4,3]$) assume spherical 3D volume/surface scaling, they are reported **strictly for the `Sphere` class** and left undefined (`—`) for anisotropic shapes and the pooled total.
+
+## 10. 🎯 Uncertainty Propagation
 
 $$
 \frac{\delta d}{d} = \frac{\delta s}{s},
@@ -292,7 +485,7 @@ Additional, non-calibration uncertainty sources are the segmentation boundary
 (≈ 1 px per side, i.e. ≈ 2 px per diameter) and the subjective choice of gates;
 both are documented by archiving the parameter snapshot with the data.
 
-## 10. ⚠️ Assumptions and Limitations
+## 11. ⚠️ Assumptions and Limitations
 
 1. **Projection of a 3D droplet.** A droplet outside the focal plane is blurred
    symmetrically and measured with an inflated diameter; only in-focus droplets
@@ -309,7 +502,7 @@ both are documented by archiving the parameter snapshot with the data.
 6. **Bounded downscale.** When $k > 1$, droplets smaller than about 3 px on the
    downscaled plane fall below the measurable limit.
 
-## 11. 🔁 Reproducibility Contract
+## 12. 🔁 Reproducibility Contract
 
 Archive the raw micrographs, the objective preset name and its µm/px value, the
 emulsion profile, the smoothing strength, the gate values, the image SHA-256 and
@@ -317,7 +510,7 @@ the build identity. These items are all captured in the JSON session manifest, s
 the exact droplet table can be regenerated without relying on memory or on the
 current sidebar state.
 
-## 12. 📚 References
+## 13. 📚 References
 
 1. Stringer, C. et al. *Cellpose: a generalist algorithm for cellular
    segmentation.* Nature Methods 18, 100–106 (2021).

@@ -285,9 +285,17 @@ if AUTO_UPDATE_RESULT.get("updated"):
 
 
 # Internal application modules
-from cellpose_model import get_cellpose_model, run_inference, get_device, detect_hardware, cached_segment_air_bubbles_auto, cached_segment_fat_in_bubbles_deepscan, cached_segment_crystallized_multiscale, cached_segment_clsm_microspheres, smooth_internal_crystals, to_grayscale_2d
+from cellpose_model import get_cellpose_model, run_inference, get_device, detect_hardware, cached_segment_air_bubbles_auto, cached_segment_fat_in_bubbles_deepscan, cached_segment_crystallized_multiscale, cached_segment_clsm_microspheres, cached_segment_self_shaping_hybrid, smooth_internal_crystals, to_grayscale_2d
 from analyzer import (
     extract_metrics,
+    compute_shape_descriptors,
+    _contour_shape_descriptors,
+    classify_self_shaping_morphologies,
+    compute_sub_resolution_diagnostics,
+    summarize_self_shaping_classes,
+    SELF_SHAPING_CLASSES,
+    SHAPE_DESCRIPTOR_COLUMNS,
+    SHAPE_ML_FEATURES,
     calculate_granulometry_metrics,
     parse_canvas_manual_objects,
     calculate_manual_object_metrics,
@@ -300,6 +308,37 @@ from analyzer import (
     build_cluster_size_distribution,
     CONTACT_ANGLE_MODE_INDIVIDUAL,
 )
+from shape_ml import (
+    CURRENT_FEATURE_SCHEMA,
+    DEFAULT_SELF_SHAPING_MODELS_DIR,
+    SKLEARN_AVAILABLE as SHAPE_ML_AVAILABLE,
+    backfill_image_features_in_bank,
+    build_class_readiness_table,
+    clear_training_bank,
+    delete_bank_samples,
+    find_images_missing_features,
+    get_bank_path,
+    get_latest_series_name,
+    get_model_path,
+    get_verified_ids_for_image,
+    list_saved_models,
+    load_shape_model_bundle,
+    load_training_bank,
+    predict_with_shape_model,
+    relabel_bank_samples,
+    remove_image_from_bank,
+    remove_particles_from_bank,
+    sample_clean_spheres_for_bank,
+    sanitize_model_name,
+    summarize_bank_images,
+    train_shape_classifier,
+    upsert_training_samples,
+)
+from docx_omml import (
+    OMML_GENERATOR_ID,
+    build_omml_document_xml,
+    parse_markdown_blocks_with_math,
+)
 from visualizer import (
     classify_by_size,
     plot_single_phase_distribution,
@@ -307,8 +346,14 @@ from visualizer import (
     compute_histogram_plot_table,
     build_coordination_plot_table,
     plot_cluster_size_distribution,
+    plot_shape_composition,
+    render_single_particle_crop,
+    render_shape_qc_contact_sheet,
     clean_adsorbed_globule_table,
     PALETTE_COLORS,
+    SELF_SHAPING_RGB,
+    SELF_SHAPING_UNCLASSIFIED_RGB,
+    render_self_shaping_lut_overlay,
     apply_footer_dimming,
     create_mask_overlay,
     render_selected_bubbles_inspection_overlay,
@@ -323,6 +368,93 @@ from scale_detector import detect_scale_bar_pixels, detect_scale_bar
 # exists with the positional signature the component expects, so the background
 # micrograph is served through Streamlit's own MediaFileManager - no patching.
 from streamlit_drawable_canvas import st_canvas
+
+
+@st.cache_resource(show_spinner=False)
+def get_cached_shape_ml_bundle(model_path: str, file_mtime: float) -> dict:
+    """Load and cache a Few-Shot ``.joblib`` shape model bundle keyed by path and mtime."""
+    _ = float(file_mtime)
+    return load_shape_model_bundle(model_path)
+
+
+def _sync_ss_outline_from_sidebar() -> None:
+    val = bool(st.session_state.get("ss_outline_only_spheres_sidebar", False))
+    st.session_state["ss_outline_only_spheres"] = val
+    st.session_state["ss_outline_only_spheres_canvas"] = val
+
+
+def _sync_ss_outline_from_canvas() -> None:
+    val = bool(st.session_state.get("ss_outline_only_spheres_canvas", False))
+    st.session_state["ss_outline_only_spheres"] = val
+    st.session_state["ss_outline_only_spheres_sidebar"] = val
+
+
+def _sync_ss_series_from_studio() -> None:
+    val = str(st.session_state.get("ss_ml_studio_series_input", "") or "").strip()
+    if val:
+        st.session_state["ss_ml_active_series_name"] = val
+
+
+def _attach_missing_shape_features(
+    sub_df: pd.DataFrame,
+    active_manual_polygons: list,
+    pixel_to_um_ratio: float,
+) -> pd.DataFrame:
+    """Populate missing ``SHAPE_ML_FEATURES`` for manual polygons before bank upsert."""
+    if sub_df is None or sub_df.empty:
+        return sub_df
+    work = sub_df.copy()
+    poly_map = {
+        int(mp["id"]): np.asarray(mp["points"], dtype=np.float32)
+        for mp in (active_manual_polygons or ())
+        if isinstance(mp, dict) and mp.get("id") is not None and mp.get("points") is not None
+    }
+    if not poly_map:
+        return work
+    ratio = float(pixel_to_um_ratio) if float(pixel_to_um_ratio) > 0 else 1.0
+    for ridx, rrow in work.iterrows():
+        if any(f not in work.columns or pd.isna(rrow.get(f)) for f in SHAPE_ML_FEATURES):
+            pts_h = poly_map.get(int(rrow["id"]))
+            if pts_h is not None and pts_h.ndim == 2 and pts_h.shape[0] >= 3:
+                d_h = _contour_shape_descriptors(
+                    pts_h,
+                    area_px_fallback=float(rrow.get("area_um2", 0.0)) / max(ratio ** 2, 1e-12),
+                    pixel_to_um_ratio=ratio,
+                )
+                for dk, dv in d_h.items():
+                    work.loc[ridx, dk] = dv
+    return work
+
+
+def _save_manual_canvas_edits_to_bank(
+    classified_df: pd.DataFrame,
+    manual_items_key: str,
+    active_manual_polygons: list,
+    pixel_to_um_ratio: float,
+    bank_path: Path,
+    image_name: str,
+) -> Tuple[int, int]:
+    """Save manually reclassified or drawn particles on the current image to ``bank_path``."""
+    ov_ids = {int(k) for k in (st.session_state.get("manual_phase_overrides") or {}).keys()}
+    drawn_ids = {
+        int(it["id"])
+        for it in st.session_state.get(manual_items_key, [])
+        if isinstance(it, dict) and it.get("id") is not None
+    }
+    corr_ids = ov_ids | drawn_ids
+    if not corr_ids or classified_df.empty:
+        return 0, len(load_training_bank(bank_path))
+    corr_sub = classified_df[classified_df["id"].isin(corr_ids)].copy()
+    if corr_sub.empty:
+        return 0, len(load_training_bank(bank_path))
+    corr_sub = _attach_missing_shape_features(
+        corr_sub, active_manual_polygons, pixel_to_um_ratio
+    )
+    corr_sub["label"] = corr_sub["phase_class"]
+    updated_bank, n_up = upsert_training_samples(
+        bank_path, image_name, corr_sub, label_col="label"
+    )
+    return int(n_up), int(len(updated_bank))
 
 
 def safe_st_canvas(**kwargs):
@@ -747,6 +879,7 @@ SEM_FOCUS_AIR = "🫧 Air Bubbles Only (Fast & Precise)"
 SEM_FOCUS_TWO_PASS = "🫧+🟠 Both Air Bubbles & Fat Particles (Two-Pass)"
 LIGHT_PROFILE_LIQUID = "💧 Liquid Fat (Smooth Globules)"
 LIGHT_PROFILE_CRYSTALLIZED = "❄️ Crystallized Fat (Textured / Internal Crystals)"
+LIGHT_PROFILE_SELF_SHAPING = "🔷 Self-Shaping Emulsion (Geometric Shapes)"
 
 # ---------------- MANUAL CORRECTION: selection methods (v1.7.6) ----------------
 # Short labels keep all four options on one row; every downstream branch keys off
@@ -1360,6 +1493,11 @@ PARAMETER_WIDGET_DEFAULTS: dict = {
         "light_multiscale_checkbox": True,
         "light_invert_bf_checkbox": False,
         "light_solidity_slider": 0.84,
+        "self_shaping_min_px_slider": 13,
+        "self_shaping_rod_ar_slider": 2.15,
+        "self_shaping_tri_slider": 0.78,
+        "self_shaping_quad_slider": 0.80,
+        "self_shaping_solidity_slider": 0.82,
         "shared_fat_circ_slider": 0.60,
         "shared_flow_slider": 0.70,
         "shared_cellprob_slider": -1.0,
@@ -1402,6 +1540,20 @@ def default_parameter_presets() -> dict:
                 "light_invert_bf_checkbox": False,
                 "light_solidity_slider": 0.84,
                 "shared_fat_circ_slider": 0.60,
+                "shared_flow_slider": 0.70,
+                "shared_cellprob_slider": -1.0,
+                "shared_clahe_checkbox": False,
+            },
+            "🔷 Self-Shaping Emulsion (Geometric Shapes, 32x)": {
+                "light_emulsion_profile_radio": LIGHT_PROFILE_SELF_SHAPING,
+                "light_expected_droplet_um": 7.0,
+                "light_min_fat_size_input": 0.50,
+                "light_max_fat_size_input": 150.0,
+                "self_shaping_min_px_slider": 13,
+                "self_shaping_rod_ar_slider": 2.15,
+                "self_shaping_tri_slider": 0.78,
+                "self_shaping_quad_slider": 0.80,
+                "self_shaping_solidity_slider": 0.82,
                 "shared_flow_slider": 0.70,
                 "shared_cellprob_slider": -1.0,
                 "shared_clahe_checkbox": False,
@@ -1622,20 +1774,37 @@ def build_default_parameter_state(
     defaults = dict(PARAMETER_WIDGET_DEFAULTS.get(modality, {}))
 
     if is_light_mode:
-        crystallized = str(light_profile or LIGHT_PROFILE_CRYSTALLIZED).startswith("❄️")
-        defaults.update(
-            {
-                "light_emulsion_profile_radio": (
-                    LIGHT_PROFILE_CRYSTALLIZED if crystallized else LIGHT_PROFILE_LIQUID
-                ),
-                "light_expected_droplet_um": 9.0 if crystallized else 5.0,
-                "light_crystal_smooth_slider": 3 if crystallized else 0,
-                "light_multiscale_checkbox": bool(crystallized),
-                "light_invert_bf_checkbox": not crystallized,
-                "light_solidity_slider": 0.84 if crystallized else 0.72,
-                "shared_fat_circ_slider": 0.60,
-            }
-        )
+        profile_str = str(light_profile or LIGHT_PROFILE_CRYSTALLIZED)
+        if profile_str.startswith("🔷"):
+            defaults.update(
+                {
+                    "light_emulsion_profile_radio": LIGHT_PROFILE_SELF_SHAPING,
+                    "light_expected_droplet_um": 7.0,
+                    "light_min_fat_size_input": 0.50,
+                    "light_max_fat_size_input": 150.0,
+                    "self_shaping_min_px_slider": 13,
+                    "self_shaping_rod_ar_slider": 2.15,
+                    "self_shaping_tri_slider": 0.78,
+                    "self_shaping_quad_slider": 0.80,
+                    "self_shaping_solidity_slider": 0.82,
+                    "shared_clahe_checkbox": False,
+                }
+            )
+        else:
+            crystallized = profile_str.startswith("❄️")
+            defaults.update(
+                {
+                    "light_emulsion_profile_radio": (
+                        LIGHT_PROFILE_CRYSTALLIZED if crystallized else LIGHT_PROFILE_LIQUID
+                    ),
+                    "light_expected_droplet_um": 9.0 if crystallized else 5.0,
+                    "light_crystal_smooth_slider": 3 if crystallized else 0,
+                    "light_multiscale_checkbox": bool(crystallized),
+                    "light_invert_bf_checkbox": not crystallized,
+                    "light_solidity_slider": 0.84 if crystallized else 0.72,
+                    "shared_fat_circ_slider": 0.60,
+                }
+            )
 
     return {key: _json_safe_parameter(value) for key, value in defaults.items()}
 
@@ -1932,8 +2101,21 @@ def _format_param_value(key: str, value) -> str:
         "sem_ads_circ_slider",
         "light_solidity_slider",
         "clsm_microsphere_circ_slider",
+        "self_shaping_rod_ar_slider",
+        "self_shaping_tri_slider",
+        "self_shaping_quad_slider",
+        "self_shaping_solidity_slider",
     ):
         return f"{float(value):.2f}"
+    if key == "self_shaping_min_px_slider":
+        return f"{int(round(float(value)))} px"
+    if key in (
+        "self_shaping_min_tri_um",
+        "self_shaping_min_rod_um",
+        "self_shaping_min_quad_um",
+        "self_shaping_min_poly_um",
+    ):
+        return _fmt_um(value) if float(value) > 0.0 else "Off (0.0 µm)"
     if key == "light_crystal_smooth_slider":
         return f"{int(value)} / 4" if int(value) > 0 else "Off"
     return str(value)
@@ -3190,6 +3372,195 @@ def _sem_comparison_rows(diag: dict, current_params: dict) -> list:
     ]
 
 
+def _diagnose_self_shaping_microscopy(
+    gray: np.ndarray,
+    um_per_px: float,
+    current_params: dict,
+) -> dict:
+    """
+    Tailored diagnostics for Light Microscopy Self-Shaping Emulsion micrographs.
+
+    Measures the droplet diameter distribution (P5–P98), optical contrast, and
+    pixel scale via :func:`_diagnose_light_microscopy`, while always preserving
+    ``LIGHT_PROFILE_SELF_SHAPING`` and tuning vertex-preserving geometry gates.
+    """
+    base_diag = _diagnose_light_microscopy(gray, um_per_px, current_params)
+    try:
+        px_um_val = float(um_per_px)
+    except (TypeError, ValueError):
+        px_um_val = 0.20
+    px_um = max(px_um_val if math.isfinite(px_um_val) and px_um_val > 0 else 0.20, 1e-4)
+
+    d5 = float(base_diag["d5"])
+    d50 = float(base_diag["d50"])
+    d75 = float(base_diag["d75"])
+    d95 = float(base_diag["d95"])
+    d98 = float(base_diag["d98"])
+    d_aw = float(base_diag["d_area_weighted"])
+    contrast = float(base_diag["contrast"])
+    packing = float(base_diag["packing"])
+
+    expected_droplet = float(
+        np.clip(round((0.55 * d_aw + 0.45 * d75) * 2.0) / 2.0, 2.5, 25.0)
+    )
+    min_size_um = float(round(max(0.35, min(1.0, d5 * 0.60)), 2))
+    max_size_um = float(round(max(80.0, d98 * 2.2, expected_droplet * 5.0), 1))
+
+    median_px = d50 / px_um
+    min_classify_px = int(np.clip(round(max(12.0, min(16.0, 0.75 * median_px))), 10, 22))
+    rod_ar = 2.15
+    tri_min = 0.78
+    quad_min = 0.80
+    min_solidity = 0.84 if packing >= 0.55 else 0.82
+    flow = 0.75 if contrast < 60.0 else 0.70
+    cellprob = -1.5 if contrast < 60.0 else -1.0
+    model_rec = "cyto3" if contrast < 65.0 else "cyto2"
+
+    recommended_state = {
+        "light_emulsion_profile_radio": LIGHT_PROFILE_SELF_SHAPING,
+        "light_expected_droplet_um": expected_droplet,
+        "light_min_fat_size_input": min_size_um,
+        "light_max_fat_size_input": max_size_um,
+        "self_shaping_min_px_slider": min_classify_px,
+        "self_shaping_rod_ar_slider": rod_ar,
+        "self_shaping_tri_slider": tri_min,
+        "self_shaping_quad_slider": quad_min,
+        "self_shaping_solidity_slider": min_solidity,
+        "shared_flow_slider": float(flow),
+        "shared_cellprob_slider": float(cellprob),
+        "shared_clahe_checkbox": False,
+        "shared_model_type_select": model_rec,
+    }
+
+    summary_metrics = {
+        "Droplet Ø (P5-P95)": f"{d5:.1f}-{d95:.1f} µm",
+        "AI Target Ø": f"{expected_droplet:.1f} µm",
+        "Shape Gate (Min Ø)": f"{min_classify_px} px ({min_classify_px * px_um:.2f} µm)",
+        "Optical Contrast (P95-P5)": f"{contrast:.0f} GL",
+        "Active Profile": "🔷 Self-Shaping (5 Shapes)",
+    }
+
+    comparison_rows = [
+        _comparison_row(
+            "light_emulsion_profile_radio",
+            "Emulsion Droplet Profile",
+            LIGHT_PROFILE_SELF_SHAPING,
+            current_params,
+            (
+                "Self-Shaping Emulsion mode is preserved so the vertex-preserving "
+                "hybrid extractor and 5-class geometric classifier remain active."
+            ),
+        ),
+        _comparison_row(
+            "light_expected_droplet_um",
+            "Typical Droplet Diameter for AI (µm)",
+            expected_droplet,
+            current_params,
+            (
+                f"Area-weighted mean D[2,1] = {d_aw:.2f} µm and P75 = {d75:.2f} µm "
+                f"map Stream B Cellpose rescue to {expected_droplet:.1f} µm "
+                f"({expected_droplet / px_um:.0f} px at {px_um:.4f} µm/px) without "
+                "over-splitting large faceted droplets."
+            ),
+        ),
+        _comparison_row(
+            "light_min_fat_size_input",
+            "Min Particle Size (µm)",
+            min_size_um,
+            current_params,
+            (
+                f"P5 droplet diameter is {d5:.2f} µm; 60% of P5 ({min_size_um:.2f} µm) "
+                "suppresses sub-resolution camera speckle while retaining genuine tiny spheres."
+            ),
+        ),
+        _comparison_row(
+            "light_max_fat_size_input",
+            "Max Particle Size (µm)",
+            max_size_um,
+            current_params,
+            (
+                f"P98 = {d98:.1f} µm; setting {max_size_um:.1f} µm ensures large "
+                "polygonal platelets and elongated cooling rods stay classified."
+            ),
+        ),
+        _comparison_row(
+            "self_shaping_min_px_slider",
+            "Min Shape Classification Diameter (px)",
+            min_classify_px,
+            current_params,
+            (
+                f"Median droplet diameter is {median_px:.1f} px; setting the anti-pixelation "
+                f"gate to {min_classify_px} px ({min_classify_px * px_um:.2f} µm) prevents "
+                "staircased small circles from being misclassified as quadrilaterals or polygons."
+            ),
+        ),
+        _comparison_row(
+            "self_shaping_rod_ar_slider",
+            "Rod Min Aspect Ratio (L/W)",
+            rod_ar,
+            current_params,
+            "Minimum rotated-box L/W >= 2.15 cleanly isolates elongated rods from ovals.",
+        ),
+        _comparison_row(
+            "self_shaping_tri_slider",
+            "Triangle Min Triangularity",
+            tri_min,
+            current_params,
+            (
+                "Evaluated with hull triangularity (T_hull >= 0.78) and 3-fold radial FFT "
+                "symmetry S_3 so concave cooling triangles are captured cleanly."
+            ),
+        ),
+        _comparison_row(
+            "self_shaping_quad_slider",
+            "Quadrilateral Min Rectangularity",
+            quad_min,
+            current_params,
+            (
+                "Requires rectangularity >= 0.80 (or 4-fold diamond FFT symmetry S_4) with "
+                "low circle fill (<= 0.78) and low H_3 so circles never trigger false quads."
+            ),
+        ),
+        _comparison_row(
+            "self_shaping_solidity_slider",
+            "Min Convexity / Solidity",
+            min_solidity,
+            current_params,
+            (
+                f"Packing density is {packing:.0%}; solidity >= {min_solidity:.2f} "
+                "rejects concave inter-droplet background gaps and unsplit clusters."
+            ),
+        ),
+        _comparison_row(
+            "shared_clahe_checkbox",
+            "Enable CLAHE Preprocessing",
+            False,
+            current_params,
+            (
+                "Disabled for Self-Shaping brightfield frames so local contrast "
+                "equalization never exaggerates dark refraction halos around rims."
+            ),
+        ),
+        _comparison_row(
+            "shared_model_type_select",
+            "Pretrained Model",
+            model_rec,
+            current_params,
+            (
+                f"Optical contrast is {contrast:.0f} GL; {model_rec} provides the best "
+                "speed/accuracy balance for Stream B sphere rescue."
+            ),
+        ),
+    ]
+
+    return {
+        "modality": "💡 Light Microscopy (🔷 Self-Shaping Emulsion)",
+        "summary_metrics": summary_metrics,
+        "recommended_widget_state": recommended_state,
+        "comparison_rows": comparison_rows,
+    }
+
+
 def diagnose_and_recommend_parameters(
     analysis_img: np.ndarray,
     pixel_to_um_ratio: float,
@@ -3232,6 +3603,13 @@ def diagnose_and_recommend_parameters(
         raise ValueError("Empty analysis image - load a micrograph before running the advisor.")
 
     if is_light_mode:
+        _active_profile = str(
+            (current_params or {}).get("light_emulsion_profile_radio") or ""
+        )
+        if _active_profile.startswith("🔷"):
+            return _diagnose_self_shaping_microscopy(
+                gray, pixel_to_um_ratio, current_params
+            )
         diag = _diagnose_light_microscopy(gray, pixel_to_um_ratio, current_params)
         return {
             "modality": "💡 Light Microscopy",
@@ -3977,9 +4355,9 @@ st.set_page_config(
 # One source of truth for the sidebar build badge *and* the exported session manifest,
 # so a manuscript can always be traced back to the exact PhasePix build that produced
 # its numbers (together with the source-image SHA-256 recorded in Tab 4).
-PHASEPIX_BUILD_VERSION = "v2.0.3"
-PHASEPIX_BUILD_DATE = "2026.12.08"
-PHASEPIX_BUILD_TITLE = "PhasePix 2.0.3 — Extended Large-Floc (N ≥ 10) Cluster Distribution"
+PHASEPIX_BUILD_VERSION = "v2.1.0"
+PHASEPIX_BUILD_DATE = "2026-12-22"
+PHASEPIX_BUILD_TITLE = "PhasePix 2.1.0 — Self-Shaping Emulsion ML Analytics & Native Word OMML Docs"
 
 
 # =============================================================================
@@ -4265,83 +4643,8 @@ def strip_inline_markdown(text: str) -> str:
 
 
 def markdown_blocks(markdown_text: str) -> List[Dict[str, Any]]:
-    """Split Markdown into a flat, Word-writable block list.
-
-    Recognised blocks (the only constructs the bundled documents use):
-
-    ``heading`` (``level`` 1-6), ``bullet`` (``level`` 0-3), ``table``
-    (``rows`` as a list of cell lists), ``code`` (fenced) and ``paragraph``.
-
-    Display equations written as a one-line ``$$ ... $$`` become paragraphs, so
-    they survive in the ``.docx`` as typeset-ready text instead of being lost.
-    """
-    blocks: List[Dict[str, Any]] = []
-    table_rows: List[List[str]] = []
-    in_fence = False
-
-    def flush_table() -> None:
-        if table_rows:
-            blocks.append({"type": "table", "rows": [list(row) for row in table_rows]})
-            table_rows.clear()
-
-    for raw_line in str(markdown_text or "").replace("\r\n", "\n").split("\n"):
-        line = raw_line.rstrip()
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            flush_table()
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            blocks.append({"type": "code", "text": stripped})
-            continue
-        if stripped.startswith("|"):
-            if _DOC_TABLE_SEPARATOR_RE.match(stripped):
-                continue
-            table_rows.append([cell.strip() for cell in stripped.strip("|").split("|")])
-            continue
-        flush_table()
-        if not stripped:
-            continue
-        if len(stripped) >= 3 and set(stripped) <= {"-", "*", "_"}:
-            continue
-        heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
-        if heading:
-            blocks.append(
-                {
-                    "type": "heading",
-                    "level": len(heading.group(1)),
-                    "text": heading.group(2).strip(),
-                }
-            )
-            continue
-        if stripped.startswith(">"):
-            blocks.append({"type": "paragraph", "text": stripped.lstrip("> ").strip()})
-            continue
-        bullet = re.match(r"^([-*+])\s+(.*)$", stripped)
-        if bullet:
-            indent = len(line) - len(line.lstrip(" "))
-            blocks.append(
-                {
-                    "type": "bullet",
-                    "level": min(indent // 2, 3),
-                    "text": bullet.group(2).strip(),
-                }
-            )
-            continue
-        numbered = re.match(r"^(\d+)[.)]\s+(.*)$", stripped)
-        if numbered:
-            indent = len(line) - len(line.lstrip(" "))
-            blocks.append(
-                {
-                    "type": "bullet",
-                    "level": min(indent // 2, 3),
-                    "text": f"{numbered.group(1)}. {numbered.group(2).strip()}",
-                }
-            )
-            continue
-        blocks.append({"type": "paragraph", "text": stripped})
-    flush_table()
-    return blocks
+    """Split Markdown into Word-writable blocks with native OMML display math."""
+    return parse_markdown_blocks_with_math(markdown_text)
 
 
 def _docx_paragraph_xml(
@@ -4399,56 +4702,8 @@ def _docx_table_xml(rows: List[List[str]], header_bold: bool = True) -> str:
 
 
 def _docx_document_xml(blocks: List[Dict[str, Any]], title: str = "") -> str:
-    """Render a parsed Markdown block list into ``word/document.xml``."""
-    body: List[str] = []
-    # A document whose first block is already the H1 title must not repeat it as
-    # an extra "Title" paragraph (the Markdown is the single source of truth).
-    leading_heading = ""
-    if blocks:
-        first_block = blocks[0]
-        if first_block.get("type") == "heading" and int(first_block.get("level") or 0) == 1:
-            leading_heading = strip_inline_markdown(first_block.get("text", "")).strip()
-    if title and title.strip() != leading_heading:
-        body.append(_docx_paragraph_xml(title, style="Title"))
-    for block in blocks:
-        block_type = block.get("type")
-        if block_type == "heading":
-            level = min(max(int(block.get("level") or 1), 1), 4)
-            body.append(
-                _docx_paragraph_xml(block.get("text", ""), style=f"Heading{level}")
-            )
-        elif block_type == "bullet":
-            level = int(block.get("level") or 0)
-            marker = "•" if level == 0 else "◦"
-            body.append(
-                _docx_paragraph_xml(
-                    f"{marker} {block.get('text', '')}",
-                    style="ListParagraph",
-                    indent_twips=360 + 360 * level,
-                )
-            )
-        elif block_type == "table":
-            table_xml = _docx_table_xml(block.get("rows") or [])
-            if table_xml:
-                body.append(table_xml)
-                # Word merges two adjacent tables; this spacer keeps them apart.
-                body.append("<w:p/>")
-        elif block_type == "code":
-            body.append(
-                _docx_paragraph_xml(block.get("text", ""), style="CodeBlock")
-            )
-        else:
-            body.append(_docx_paragraph_xml(block.get("text", "")))
-    section_properties = (
-        '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
-        '<w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" '
-        'w:header="709" w:footer="709" w:gutter="0"/></w:sectPr>'
-    )
-    return (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-        f"<w:body>{''.join(body)}{section_properties}</w:body></w:document>"
-    )
+    """Render a parsed Markdown block list into ``word/document.xml`` with OMML math."""
+    return build_omml_document_xml(blocks, title=title)
 
 
 def _docx_heading_style_xml(
@@ -4731,13 +4986,14 @@ def ensure_docx_from_markdown(
             return docx_path
         if not user_supplied and not force:
             same_source = str(entry.get("markdown_sha256") or "") == markdown_sha
+            same_generator = str(entry.get("generator") or "") == OMML_GENERATOR_ID
             try:
                 newer_than_markdown = (
                     docx_path.stat().st_mtime >= md_path.stat().st_mtime
                 )
             except OSError:
                 newer_than_markdown = True
-            if same_source and newer_than_markdown:
+            if same_source and same_generator and newer_than_markdown:
                 return docx_path
 
     try:
@@ -4762,7 +5018,7 @@ def ensure_docx_from_markdown(
         "markdown_sha256": markdown_sha,
         "docx_sha256": doc_sha256_file(docx_path),
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "generator": "phasepix-minimal-openxml/1.0",
+        "generator": OMML_GENERATOR_ID,
     }
     save_doc_manifest(manifest, docs_dir)
     return docx_path
@@ -4825,16 +5081,20 @@ def _docx_blocks_from_python_docx(docx_path: Path) -> Optional[List[Dict[str, An
         for child in document.element.body.iterchildren():
             tag = _docx_local_tag(child)
             if tag == "p":
-                text = PythonDocxParagraph(child, document).text.strip()
+                text = (PythonDocxParagraph(child, document).text or "").strip()
+                if not text:
+                    text = _docx_paragraph_text(child)
                 if text:
                     blocks.append({"type": "paragraph", "text": text})
             elif tag == "tbl":
-                table = PythonDocxTable(child, document)
-                rows = [
-                    [(cell.text or "").strip() for cell in row.cells]
-                    for row in table.rows
-                ]
-                rows = [row for row in rows if any(cell for cell in row)]
+                rows = _docx_table_rows(child)
+                if not rows:
+                    table = PythonDocxTable(child, document)
+                    rows = [
+                        [(cell.text or "").strip() for cell in row.cells]
+                        for row in table.rows
+                    ]
+                    rows = [row for row in rows if any(cell for cell in row)]
                 if rows:
                     blocks.append({"type": "table", "rows": rows})
         return blocks or None
@@ -6356,6 +6616,22 @@ def cached_extract_metrics(
     )
 
 
+@st.cache_data(show_spinner=False, max_entries=16)
+def cached_compute_shape_descriptors(
+    mask: np.ndarray,
+    pixel_to_um_ratio: float,
+    raw_img: Optional[np.ndarray] = None,
+    schema_version: str = CURRENT_FEATURE_SCHEMA,
+) -> pd.DataFrame:
+    """Cached geometric, facet, border, and optical descriptor extraction for Self-Shaping mode."""
+    _ = str(schema_version)
+    return compute_shape_descriptors(
+        mask=mask,
+        pixel_to_um_ratio=pixel_to_um_ratio,
+        raw_img=raw_img,
+    )
+
+
 def extract_scale_um_from_filename(image_name: str) -> float:
     """
     Extract nominal scale-bar length in micrometers from a filename.
@@ -7107,9 +7383,14 @@ def _resolve_clicked_particles(
         px, py = int(round(px_f)), int(round(py_f))
 
         hit_id = None
-        if mask_2d is not None and 0 <= py < mask_h and 0 <= px < mask_w:
+        for poly_id, pts_arr in polygon_entries:
+            if cv2.pointPolygonTest(pts_arr, (px_f, py_f), False) >= 0:
+                hit_id = int(poly_id)
+                break
+
+        if hit_id is None and mask_2d is not None and 0 <= py < mask_h and 0 <= px < mask_w:
             exact = int(mask_2d[py, px])
-            if 0 < exact < 10000:
+            if exact > 0:
                 hit_id = exact
             else:
                 pad = int(max(0, neighborhood_px))
@@ -7120,12 +7401,6 @@ def _resolve_clicked_particles(
                 if labels.size:
                     values, counts = np.unique(labels, return_counts=True)
                     hit_id = int(values[int(np.argmax(counts))])
-
-        if hit_id is None:
-            for poly_id, pts_arr in polygon_entries:
-                if cv2.pointPolygonTest(pts_arr, (px_f, py_f), False) >= 0:
-                    hit_id = int(poly_id)
-                    break
 
         if hit_id is None and ids_arr.size:
             finite = np.isfinite(ids_arr) & np.isfinite(cx_arr) & np.isfinite(cy_arr)
@@ -7200,6 +7475,8 @@ def _respect_manual_adsorbed_overrides(
         if norm_ov == "adsorbed_fat":
             classified_df.loc[match, "in_bubble"] = True
         classified_df.loc[match, "phase_class"] = norm_ov
+        if "shape_confidence" in classified_df.columns:
+            classified_df.loc[match, "shape_confidence"] = 100.0
 
     if "in_bubble" in classified_df.columns:
         manual_ids = set()
@@ -7360,30 +7637,13 @@ def _canvas_phase_visibility(
     show_air: bool,
     show_corona: bool = True,
     isolate_unclassified: bool = False,
+    self_shaping_visibility: Optional[dict] = None,
 ) -> dict:
     """
     Decide which phases are painted onto the Manual-Correction canvas.
-
-    Outside ``🎨 Click to Reclassify`` mode every phase keeps its historical
-    behaviour (all painted). In Group Click mode the Sidebar Section 6 visibility
-    state is honoured, and ``isolate_unclassified`` hides every already-classified
-    phase so only the green Unclassified particles remain on the raw micrograph.
-
-    Args:
-        reclassify_mode: True when the 🎨 Group Click selection method is active.
-        show_unclassified: Paint green Unclassified particles.
-        show_fat: Paint orange matrix-fat particles.
-        show_adsorbed: Paint honey-gold interior adsorbed-fat globules.
-        show_air: Paint sky-blue air bubbles.
-        show_corona: Paint pure lemon-yellow ``corona_fat`` (equatorial rim) globules.
-        isolate_unclassified: Hide fat / adsorbed fat / air entirely.
-
-    Returns:
-        dict: ``{phase_key: bool}`` for ``air_bubbles``, ``fat_particles``,
-        ``adsorbed_fat``, ``corona_fat`` and ``unclassified``.
     """
     if not reclassify_mode:
-        return {
+        base_vis = {
             "air_bubbles": True,
             "fat_particles": True,
             CLSM_PHASE_KEY: True,
@@ -7391,6 +7651,9 @@ def _canvas_phase_visibility(
             "corona_fat": True,
             "unclassified": True,
         }
+        for shape_key in SELF_SHAPING_CLASSES:
+            base_vis[shape_key] = True
+        return base_vis
 
     visible = {
         "air_bubbles": bool(show_air),
@@ -7400,12 +7663,19 @@ def _canvas_phase_visibility(
         "corona_fat": bool(show_corona),
         "unclassified": bool(show_unclassified),
     }
+    for shape_key in SELF_SHAPING_CLASSES:
+        if isinstance(self_shaping_visibility, dict):
+            visible[shape_key] = bool(self_shaping_visibility.get(shape_key, True))
+        else:
+            visible[shape_key] = bool(show_fat)
     if isolate_unclassified:
         visible["air_bubbles"] = False
         visible["fat_particles"] = False
         visible[CLSM_PHASE_KEY] = False
         visible["adsorbed_fat"] = False
         visible["corona_fat"] = False
+        for shape_key in SELF_SHAPING_CLASSES:
+            visible[shape_key] = False
     return visible
 
 
@@ -7615,13 +7885,14 @@ def cached_prune_nested_auto_objects(
         Tuple[pd.DataFrame, np.ndarray]: cleaned DataFrame and cleaned mask (rejected
         labels zeroed out with an O(1) look-up table).
     """
-    auto_df = df_in[df_in["id"] < 10000].sort_values(by="area_um2", ascending=False)
-    valid_auto_ids = []
     masks_int = (
         mask_arr
         if np.issubdtype(mask_arr.dtype, np.integer)
         else mask_arr.astype(np.int32)
     )
+    max_auto_mask_id = int(masks_int.max()) if masks_int.size else 0
+    auto_df = df_in[df_in["id"] <= max_auto_mask_id].sort_values(by="area_um2", ascending=False)
+    valid_auto_ids = []
     label_slices = None
     try:
         label_slices = find_objects(masks_int)
@@ -7737,9 +8008,9 @@ def cached_prune_nested_auto_objects(
         else:
             occupied_sub |= obj_mask
 
-    # Keep valid auto objects and all manual objects (id >= 10000)
+    # Keep valid auto objects and any appended manual objects (id > max_auto_mask_id)
     valid_all_ids = set(valid_auto_ids) | set(
-        df_in[df_in["id"] >= 10000]["id"].tolist()
+        df_in[df_in["id"] > max_auto_mask_id]["id"].tolist()
     )
     if not valid_all_ids:
         return df_in, mask_arr
@@ -7841,6 +8112,9 @@ with st.sidebar:
             st.session_state["light_profile_tracker"] = _pending_parameter_updates[
                 "light_emulsion_profile_radio"
             ]
+            st.session_state["_persisted_light_emulsion_profile"] = (
+                _pending_parameter_updates["light_emulsion_profile_radio"]
+            )
 
     _preset_saved_flash = st.session_state.pop("_preset_saved_flash", None)
     if _preset_saved_flash:
@@ -7960,10 +8234,15 @@ with st.sidebar:
 
     if input_source == "From 'images/' folder":
         if available_images:
+            _img_select_key = f"image_file_selectbox_{images_primary_dir}"
+            _pending_img = st.session_state.pop("_pending_switch_image_path", None)
+            if _pending_img is not None and _pending_img in available_images:
+                st.session_state[_img_select_key] = _pending_img
             selected_path = st.selectbox(
                 f"Choose File ({len(available_images)} found)",
                 options=available_images,
                 format_func=lambda p: p.name,
+                key=_img_select_key,
                 help=f"Automatically lists all micrographs located in the '{images_primary_dir}/' directory.",
             )
             if selected_path:
@@ -8036,7 +8315,7 @@ with st.sidebar:
                 # that micrograph as the first image of a fresh session.
                 _active_light_profile = st.session_state.get(
                     "light_emulsion_profile_radio"
-                )
+                ) or st.session_state.get("_persisted_light_emulsion_profile")
                 for _default_key, _default_value in build_default_parameter_state(
                     is_light_mode, _active_light_profile, is_clsm_mode
                 ).items():
@@ -8044,9 +8323,11 @@ with st.sidebar:
                 if is_light_mode:
                     # Keep the profile tracker aligned with the freshly rendered
                     # profile radio so the polarity default is not re-applied twice.
-                    st.session_state["light_profile_tracker"] = st.session_state.get(
+                    _reset_prof = st.session_state.get(
                         "light_emulsion_profile_radio", LIGHT_PROFILE_CRYSTALLIZED
                     )
+                    st.session_state["light_profile_tracker"] = _reset_prof
+                    st.session_state["_persisted_light_emulsion_profile"] = _reset_prof
                 st.session_state["force_class_refresh"] = True
                 st.toast(
                     "♻️ New micrograph loaded — parameters reset to clean defaults.",
@@ -8500,42 +8781,130 @@ with st.sidebar:
             key="sem_sample_type_radio",
         )
 
+    def _apply_morphological_floor(floor_um: float) -> None:
+        """Update Self-Shaping min particle size before the next run without mid-sidebar st.rerun()."""
+        st.session_state["light_min_fat_size_input"] = round(float(floor_um), 2)
+
+    _sec4_is_self_shaping = False
+    _ss_min_size_diag_slot = None
     if is_light_mode:
+        _pending_ss_sync = st.session_state.pop("_pending_self_shaping_size_sync", None)
+        if _pending_ss_sync == "to_ss":
+            st.session_state["light_min_fat_size_input"] = 0.50
+            if float(st.session_state.get("light_max_fat_size_input", 50.0)) <= 60.0:
+                st.session_state["light_max_fat_size_input"] = 150.0
+            st.session_state["shared_clahe_checkbox"] = False
+            st.session_state["show_particle_labels_toggle"] = False
+        elif _pending_ss_sync == "from_ss":
+            if float(st.session_state.get("light_max_fat_size_input", 150.0)) == 150.0:
+                st.session_state["light_max_fat_size_input"] = 50.0
+
+        _persisted_prof = str(
+            st.session_state.get(
+                "_persisted_light_emulsion_profile", LIGHT_PROFILE_CRYSTALLIZED
+            )
+        )
+        if "light_emulsion_profile_radio" not in st.session_state:
+            st.session_state["light_emulsion_profile_radio"] = _persisted_prof
+        _active_light_prof_sec4 = str(
+            st.session_state.get("light_emulsion_profile_radio", _persisted_prof)
+        )
+        _sec4_is_self_shaping = _active_light_prof_sec4.startswith("🔷")
+
         # ── Light Microscopy: phase locked to single-phase Emulsion ──────────
         detection_focus = None
-        st.info(
-            "🟠 **Light Microscopy Mode: Emulsion (Fat Droplets Analysis)** — "
-            "phase classification is locked to fat droplet sizing.",
-            icon="🔒",
-        )
-        st.markdown("**Fat Particle Size Range (µm):**")
-        col_fat1, col_fat2 = st.columns(2)
-        with col_fat1:
-            min_fat_size = float(st.number_input(
-                "Min Fat Particle Size (µm)",
-                min_value=0.0,
-                max_value=5000.0,
-                value=0.50,
-                step=0.05,
-                help="Minimum equivalent diameter in micrometers for fat droplets.",
-                key="light_min_fat_size_input",
-            ))
-        with col_fat2:
-            max_fat_size = float(st.number_input(
-                "Max Fat Particle Size (µm)",
-                min_value=0.0,
-                max_value=5000.0,
-                value=50.0,
-                step=0.5,
-                help="Maximum equivalent diameter in micrometers for fat droplets.",
-                key="light_max_fat_size_input",
-            ))
+        if _sec4_is_self_shaping:
+            st.info(
+                "🔷 **Self-Shaping Emulsion: Active Size & Debris Filter** — "
+                "objects outside `[Min, Max]` µm are excluded as debris "
+                "(omitted from `Unclassified`, counts, tables, and overlays).",
+                icon="🔷",
+            )
+            st.markdown("**Particle Size Range (µm):**")
+            col_fat1, col_fat2 = st.columns(2)
+            with col_fat1:
+                min_fat_size = float(st.number_input(
+                    "Min Particle Size (µm)",
+                    min_value=0.0,
+                    max_value=5000.0,
+                    value=0.50,
+                    step=0.05,
+                    help="Minimum equivalent diameter in micrometers for geometric droplets.",
+                    key="light_min_fat_size_input",
+                ))
+            with col_fat2:
+                max_fat_size = float(st.number_input(
+                    "Max Particle Size (µm)",
+                    min_value=0.0,
+                    max_value=5000.0,
+                    value=150.0,
+                    step=1.0,
+                    help="Maximum equivalent diameter in micrometers for geometric droplets.",
+                    key="light_max_fat_size_input",
+                ))
+            _floor_8px_um = round(8.0 * float(pixel_to_um_ratio), 2)
+            _floor_5px_um = round(5.0 * float(pixel_to_um_ratio), 2)
+            with st.container(border=True):
+                st.caption(
+                    f"💡 **Min Size Advisor** · Morphological floor: **8 px = {_floor_8px_um:.2f} µm** "
+                    f"· Diffraction/sizing floor: **5 px = {_floor_5px_um:.2f} µm**"
+                )
+                _ss_min_size_diag_slot = st.empty()
+                st.button(
+                    f"🎯 Apply 8-px Morphological Floor ({_floor_8px_um:.2f} µm)",
+                    use_container_width=True,
+                    key="ss_apply_8px_floor_btn",
+                    on_click=_apply_morphological_floor,
+                    args=(float(_floor_8px_um),),
+                    help=(
+                        "Sets Min Particle Size (µm) to 8 px for the active objective calibration "
+                        "so sub-resolution pixel slivers are excluded as debris. Lock one consistent "
+                        "minimum cutoff across an entire experimental series for fair comparisons."
+                    ),
+                )
+        else:
+            st.info(
+                "🟠 **Light Microscopy Mode: Emulsion (Fat Droplets Analysis)** — "
+                "phase classification is locked to fat droplet sizing.",
+                icon="🔒",
+            )
+            st.markdown("**Fat Particle Size Range (µm):**")
+            col_fat1, col_fat2 = st.columns(2)
+            with col_fat1:
+                min_fat_size = float(st.number_input(
+                    "Min Fat Particle Size (µm)",
+                    min_value=0.0,
+                    max_value=5000.0,
+                    value=0.50,
+                    step=0.05,
+                    help="Minimum equivalent diameter in micrometers for fat droplets.",
+                    key="light_min_fat_size_input",
+                ))
+            with col_fat2:
+                max_fat_size = float(st.number_input(
+                    "Max Fat Particle Size (µm)",
+                    min_value=0.0,
+                    max_value=5000.0,
+                    value=50.0,
+                    step=0.5,
+                    help="Maximum equivalent diameter in micrometers for fat droplets.",
+                    key="light_max_fat_size_input",
+                ))
         # Internal defaults for hidden air bubble settings
         min_air_size = 10.0
         max_air_size = 100.0
         overlap_priority = "Air Bubbles"
         out_of_range_handling = "Unclassified"
-        st.caption(f"🟧 Fat: [{min_fat_size:.2f}, {max_fat_size:.2f}] µm")
+        if _sec4_is_self_shaping:
+            st.caption(f"🔷 Active Size Window: [{min_fat_size:.2f}, {max_fat_size:.2f}] µm (applies live)")
+            _debris_n_sec4 = int(st.session_state.get("_ss_debris_excluded_count", 0))
+            if _debris_n_sec4 > 0:
+                st.caption(
+                    f"🧹 Excluded by size range (< {min_fat_size:.2f} or > {max_fat_size:.2f} µm): "
+                    f"{_debris_n_sec4:,} debris objects"
+                )
+        else:
+            st.caption(f"🟧 Fat: [{min_fat_size:.2f}, {max_fat_size:.2f}] µm")
 
     elif is_clsm_mode:
         # ── Confocal Fluorescence: colloidal silica microspheres ─────────────
@@ -8731,14 +9100,15 @@ with st.sidebar:
         )
 
 
-    if st.button("🔄 Apply Size Ranges & Classification", use_container_width=True):
-        # Force clear sticky table/editor state so classification refreshes immediately
-        editor_keys = [k for k in list(st.session_state.keys()) if str(k).startswith("particle_data_editor")]
-        for k in editor_keys:
-            del st.session_state[k]
-        st.session_state["manual_phase_overrides"] = {}
-        st.session_state["force_class_refresh"] = True
-        st.rerun()
+    if not _sec4_is_self_shaping:
+        if st.button("🔄 Apply Size Ranges & Classification", use_container_width=True):
+            # Force clear sticky table/editor state so classification refreshes immediately
+            editor_keys = [k for k in list(st.session_state.keys()) if str(k).startswith("particle_data_editor")]
+            for k in editor_keys:
+                del st.session_state[k]
+            st.session_state["manual_phase_overrides"] = {}
+            st.session_state["force_class_refresh"] = True
+            st.rerun()
 
     st.divider()
 
@@ -8747,22 +9117,42 @@ with st.sidebar:
     # Emulsion optical profile (Light Microscopy only)
     emulsion_profile = "N/A (SEM Mode)"
     is_crystallized_mode = False
+    is_self_shaping_mode = False
+    ss_min_px = 13
+    ss_rod_ar = 2.15
+    ss_tri_min = 0.78
+    ss_quad_min = 0.80
+    ss_min_solidity = 0.82
+    ss_engine_mode = "📐 Rule-Based Physics + FFT (Zero-Shot)"
+    ss_selected_model_path: Optional[str] = None
+    ss_selected_model_meta: Optional[dict] = None
+    ss_ml_min_conf = 0.45
     if is_light_mode:
         emulsion_profile = st.radio(
             "Emulsion Droplet Profile",
             options=[
-                "💧 Liquid Fat (Smooth Globules)",
-                "❄️ Crystallized Fat (Textured / Internal Crystals)",
+                LIGHT_PROFILE_LIQUID,
+                LIGHT_PROFILE_CRYSTALLIZED,
+                LIGHT_PROFILE_SELF_SHAPING,
             ],
             index=1,
             help=(
                 "**Liquid Fat:** Standard inference for smooth, homogeneous droplets.\n"
                 "**Crystallized Fat:** Applies edge-preserving smoothing to erase internal crystal lines "
-                "so Cellpose does not split globules into fragments, and enforces stricter convexity (Solidity)."
+                "so Cellpose does not split globules into fragments, and enforces stricter convexity (Solidity).\n"
+                "**Self-Shaping Emulsion (Geometric Shapes):** Vertex-preserving hybrid extractor + "
+                "5-class invariant geometric classifier (Sphere, Triangle, Rod, Quadrilateral, Polygon)."
             ),
             key="light_emulsion_profile_radio",
         )
+        st.session_state["_persisted_light_emulsion_profile"] = str(emulsion_profile)
         is_crystallized_mode = emulsion_profile.startswith("❄️")
+        is_self_shaping_mode = emulsion_profile.startswith("🔷")
+        if _sec4_is_self_shaping != is_self_shaping_mode:
+            st.session_state["_pending_self_shaping_size_sync"] = (
+                "to_ss" if is_self_shaping_mode else "from_ss"
+            )
+            st.rerun()
 
     # CLSM optical channel (Confocal Fluorescence only). ``None`` outside CLSM so
     # the cached segmentation call and the classification tracker stay valid.
@@ -8878,7 +9268,11 @@ with st.sidebar:
             # Physical (µm) target scale — automatically converted to pixels using the
             # active objective calibration, and no longer capped at 45 px so large
             # crystallized globules are captured whole instead of split into shards.
-            default_cp_um = 9.0 if is_crystallized_mode else 5.0
+            default_cp_um = (
+                7.0
+                if is_self_shaping_mode
+                else (9.0 if is_crystallized_mode else 5.0)
+            )
             expected_droplet_um = float(
                 st.slider(
                     "🎯 Typical Droplet Diameter for AI (µm)",
@@ -8979,6 +9373,174 @@ with st.sidebar:
         st.caption(
             "ℹ️ CLSM: only the microsphere circularity gate is applied — every "
             "detected object inside the Section 4 size range is one sphere."
+        )
+    elif is_light_mode and is_self_shaping_mode:
+        # Self-Shaping Emulsion (5 geometric shape classes): replace crystal
+        # smoothing and strict-circularity filters with geometric shape controls.
+        air_min_circularity = 0.50
+        ads_min_circularity = 0.30
+        enable_deepscan = False
+        fat_min_circularity = 0.0
+        crystal_smooth_strength = 0
+        enable_multiscale_crystal = False
+
+        _ss_engine_options = [
+            "📐 Rule-Based Physics + FFT (Zero-Shot)",
+            "🧠 Trained Lab ML Model (.joblib)",
+        ]
+        _saved_ss_models = list_saved_models(DEFAULT_SELF_SHAPING_MODELS_DIR)
+        _bundled_model_path = get_model_path(
+            "Self_Shaping_Emulsion", DEFAULT_SELF_SHAPING_MODELS_DIR
+        )
+        _has_bundled_model = bool(
+            SHAPE_ML_AVAILABLE and _bundled_model_path.exists()
+        )
+        if st.session_state.pop("_pending_activate_ss_ml_model", None) is not None:
+            st.session_state["ss_classification_engine_radio"] = _ss_engine_options[1]
+        _pending_sel_path = st.session_state.pop("_pending_ss_ml_model_path", None)
+        if _pending_sel_path is not None:
+            st.session_state["ss_ml_model_select"] = str(_pending_sel_path)
+
+        ss_engine_mode = st.radio(
+            "Classification Engine",
+            options=_ss_engine_options,
+            index=(1 if _has_bundled_model else 0),
+            key="ss_classification_engine_radio",
+            help=(
+                "**Rule-Based Physics + FFT:** Zero-shot geometric + radial harmonic classifier.\n"
+                "**Trained Lab ML Model (.joblib):** Calibrated Soft-Voting Ensemble "
+                "(ExtraTrees + RobustScaler/RBF-SVM + StandardScaler/LogisticRegression) "
+                "over 31 scale-, rotation-, and contrast-invariant descriptors."
+            ),
+        )
+        if ss_engine_mode.startswith("🧠"):
+            if not SHAPE_ML_AVAILABLE:
+                st.warning("Install `scikit-learn` and `joblib` to use Trained Lab ML Models.", icon="⚠️")
+            elif not _saved_ss_models:
+                st.info(
+                    "No `.joblib` models saved yet in `self_shaping_models/`. "
+                    "Collect examples & train one in **📊 Interactive Dashboard → "
+                    "🖼️ Visual QC & Few-Shot Shape Training Studio**.",
+                    icon="🧠",
+                )
+            else:
+                _model_paths = [m["model_path"] for m in _saved_ss_models]
+                _model_map = {m["model_path"]: m for m in _saved_ss_models}
+                _default_model_idx = 0
+                for _mi, _mp in enumerate(_model_paths):
+                    if (
+                        Path(_mp).name == "Self_Shaping_Emulsion.joblib"
+                        or _model_map[_mp].get("model_name") == "Self_Shaping_Emulsion"
+                    ):
+                        _default_model_idx = _mi
+                        break
+                ss_selected_model_path = st.selectbox(
+                    "Saved Lab ML Model (.joblib)",
+                    options=_model_paths,
+                    index=_default_model_idx,
+                    format_func=lambda p: (
+                        f"{_model_map[p]['model_name']} "
+                        f"(F1={_model_map[p]['macro_f1']:.2f}, N={_model_map[p]['n_samples']})"
+                    ),
+                    key="ss_ml_model_select",
+                )
+                ss_selected_model_meta = _model_map.get(ss_selected_model_path)
+                if ss_selected_model_meta:
+                    st.caption(
+                        f"Macro-F1: **{ss_selected_model_meta['macro_f1']:.2f}** | "
+                        f"N={ss_selected_model_meta['n_samples']:,} across "
+                        f"{ss_selected_model_meta['n_images']} image(s)"
+                    )
+                    if ss_selected_model_meta.get("readiness"):
+                        st.caption(ss_selected_model_meta["readiness"])
+                ss_ml_min_conf = float(
+                    st.slider(
+                        "🧠 Min ML Confidence",
+                        min_value=0.30,
+                        max_value=0.85,
+                        value=0.45,
+                        step=0.05,
+                        key="ss_ml_min_conf_slider",
+                        help="Predictions below this class probability are routed to Unclassified for Active Learning.",
+                    )
+                )
+
+        ss_min_px = int(
+            st.slider(
+                "🔵 Min Shape Classification Diameter (px)",
+                min_value=6,
+                max_value=35,
+                value=13,
+                step=1,
+                help=(
+                    "Droplets smaller than this diameter in pixels fall back to the "
+                    "anti-pixelation gate (Sphere vs. Rod) because polygon vertices "
+                    "cannot be resolved reliably on small raster blobs."
+                ),
+                key="self_shaping_min_px_slider",
+            )
+        )
+        st.caption(
+            f"↳ **{ss_min_px} px ≈ {ss_min_px * float(pixel_to_um_ratio):.2f} µm** "
+            f"(at {float(pixel_to_um_ratio):.4f} µm/px)"
+        )
+        if ss_engine_mode.startswith("🧠"):
+            st.caption(
+                f"🧠 Trained ML mode uses an **8 px** ({8.0 * float(pixel_to_um_ratio):.2f} µm) "
+                "morphological gate so the model classifies small crystals down to ~8 px."
+            )
+        ss_rod_ar = float(
+            st.slider(
+                "🔴 Rod Min Aspect Ratio (L/W)",
+                min_value=1.6,
+                max_value=4.0,
+                value=2.15,
+                step=0.05,
+                help="Minimum rotated-box length-to-width ratio L/W required for elongated rods.",
+                key="self_shaping_rod_ar_slider",
+            )
+        )
+        ss_tri_min = float(
+            st.slider(
+                "🟢 Triangle Min Triangularity",
+                min_value=0.65,
+                max_value=0.95,
+                value=0.78,
+                step=0.01,
+                help=(
+                    "Evaluates convex-hull triangularity T_hull and 3-fold radial FFT "
+                    "symmetry S_3 so cooling triangles with slightly concave inward-bowed "
+                    "edges are captured cleanly."
+                ),
+                key="self_shaping_tri_slider",
+            )
+        )
+        ss_quad_min = float(
+            st.slider(
+                "🟠 Quadrilateral Min Rectangularity",
+                min_value=0.70,
+                max_value=0.95,
+                value=0.80,
+                step=0.01,
+                help="Minimum ratio of contour area to minimum-area rotated rectangle (diamonds also qualify via S_4).",
+                key="self_shaping_quad_slider",
+            )
+        )
+        ss_min_solidity = float(
+            st.slider(
+                "🟣 Min Convexity / Solidity (rejects gaps)",
+                min_value=0.70,
+                max_value=0.95,
+                value=0.82,
+                step=0.01,
+                help="Rejects concave inter-droplet background gaps; true geometric droplets are convex.",
+                key="self_shaping_solidity_slider",
+            )
+        )
+        fat_min_solidity = ss_min_solidity
+        st.caption(
+            "ℹ️ Self-Shaping Emulsion: Method 1 scale-invariant Radial FFT (H2–H8) + "
+            "soft competitive scoring (no crystal smoothing or circularity cut)."
         )
     elif is_light_mode:
         # Light microscopy (single-phase emulsion): air-bubble / adsorbed-fat
@@ -9168,7 +9730,11 @@ with st.sidebar:
 
     # Optical preprocessing for transmitted-light (brightfield) micrographs
     invert_brightfield = False
-    if is_light_mode:
+    if is_light_mode and is_self_shaping_mode:
+        # Hybrid vertex-preserving extractor manages brightfield flattening and
+        # polarity internally for both Stream A and Stream B.
+        invert_brightfield = False
+    elif is_light_mode:
         # Keep the widget's polarity default in sync with the selected optical
         # profile, unless the user (or the AI advisor) explicitly overrode it.
         if st.session_state.get("light_profile_tracker") != emulsion_profile:
@@ -9226,6 +9792,11 @@ with st.sidebar:
         "light_multiscale_checkbox": bool(enable_multiscale_crystal),
         "light_invert_bf_checkbox": bool(invert_brightfield) if is_light_mode else None,
         "light_solidity_slider": float(fat_min_solidity) if is_light_mode else None,
+        "self_shaping_min_px_slider": int(ss_min_px) if is_self_shaping_mode else None,
+        "self_shaping_rod_ar_slider": float(ss_rod_ar) if is_self_shaping_mode else None,
+        "self_shaping_tri_slider": float(ss_tri_min) if is_self_shaping_mode else None,
+        "self_shaping_quad_slider": float(ss_quad_min) if is_self_shaping_mode else None,
+        "self_shaping_solidity_slider": float(ss_min_solidity) if is_self_shaping_mode else None,
         "shared_fat_circ_slider": float(fat_min_circularity),
         "shared_flow_slider": float(flow_threshold),
         "shared_cellprob_slider": float(cellprob_threshold),
@@ -9292,6 +9863,7 @@ with st.sidebar:
                 _advisor_proposal["image_name"] = image_name
                 _advisor_proposal["is_light_mode"] = bool(is_light_mode)
                 _advisor_proposal["is_clsm_mode"] = bool(is_clsm_mode)
+                _advisor_proposal["light_profile"] = str(emulsion_profile)
                 _advisor_proposal["sample_type"] = str(sample_type)
                 _advisor_proposal["calibration_um_per_px"] = float(pixel_to_um_ratio)
                 st.session_state["autotune_proposal"] = _advisor_proposal
@@ -9478,6 +10050,8 @@ with st.sidebar:
         # Cluster & Coalescence tab through one canonical session-state slot.
         clsm_backdrop_selector("sidebar")
 
+    self_shaping_visibility: Optional[dict] = None
+    outline_only_spheres: bool = False
     if sample_type == "Foam":
         show_air = st.checkbox("Show Air Bubbles", value=True)
         show_fat = False
@@ -9500,6 +10074,65 @@ with st.sidebar:
         )
         fat_opacity = 0.0
         z_order = "Air over Fat"
+
+    elif sample_type == "Emulsion" and is_self_shaping_mode:
+        show_air = False
+        show_adsorbed = False
+        show_corona = False
+        air_opacity = 0.0
+        adsorbed_opacity = 0.0
+        z_order = "Fat over Air"
+
+        if "ss_outline_only_spheres" not in st.session_state:
+            st.session_state["ss_outline_only_spheres"] = False
+        if "ss_outline_only_spheres_sidebar" not in st.session_state:
+            st.session_state["ss_outline_only_spheres_sidebar"] = bool(
+                st.session_state["ss_outline_only_spheres"]
+            )
+
+        outline_only_spheres = st.checkbox(
+            "🔍 Highlight Non-Spherical Shapes (Outline-Only Spheres)",
+            key="ss_outline_only_spheres_sidebar",
+            on_change=_sync_ss_outline_from_sidebar,
+            help=(
+                "Renders Spheres as crisp thin blue outlines only (no opaque interior fill) "
+                "while Triangles, Rods, Quadrilaterals, Polygons, and Unclassified stay filled."
+            ),
+        )
+        st.session_state["ss_outline_only_spheres"] = bool(outline_only_spheres)
+
+        col_ss1, col_ss2 = st.columns(2)
+        with col_ss1:
+            _ss_show_sphere = st.checkbox("🔵 Show Spheres", value=True, key="ss_show_sphere")
+            _ss_show_rod = st.checkbox("🔴 Show Rods", value=True, key="ss_show_rod")
+            _ss_show_poly = st.checkbox("🟣 Show Polygons", value=True, key="ss_show_polygon")
+        with col_ss2:
+            _ss_show_tri = st.checkbox("🟢 Show Triangles", value=True, key="ss_show_triangle")
+            _ss_show_quad = st.checkbox("🟠 Show Quadrilaterals", value=True, key="ss_show_quad")
+            show_unclassified = st.checkbox(
+                "🟤 Show Unclassified",
+                value=True,
+                key="show_unclassified_toggle",
+                help="Toggles the warm brown Unclassified underlay.",
+            )
+
+        self_shaping_visibility = {
+            "sphere": bool(_ss_show_sphere),
+            "triangle": bool(_ss_show_tri),
+            "rod": bool(_ss_show_rod),
+            "quadrilateral": bool(_ss_show_quad),
+            "polygon": bool(_ss_show_poly),
+        }
+        show_fat = any(self_shaping_visibility.values())
+        fat_opacity = st.slider(
+            "Shape Overlay Opacity",
+            min_value=0.0,
+            max_value=1.0,
+            value=0.35,
+            step=0.05,
+            key="ss_overlay_opacity_slider",
+            help="Transparency level for the 5 geometric shape overlay layers.",
+        )
 
     elif sample_type == "Emulsion":
         show_air = False
@@ -9618,7 +10251,7 @@ with st.sidebar:
     # Universal for all sample types (Foam / Emulsion / Whipped Emulsion)
     show_labels = st.checkbox(
         "🔢 Show Particle ID Numbers",
-        value=True,
+        value=not is_self_shaping_mode,
         key="show_particle_labels_toggle",
         help="Uncheck to hide ID numbers and get a clean color-coded phase distribution map for publications/reports."
     )
@@ -9702,7 +10335,12 @@ with st.sidebar:
 
 
 # ---------------- MAIN APPLICATION DISPLAY ----------------
-if is_light_mode:
+if is_light_mode and is_self_shaping_mode:
+    st.title("PhasePix: Quantitative Light Microscopy Emulsion Analyzer")
+    st.markdown(
+        "Automated brightfield geometric morphometry, vertex-preserving 5-class shape classification (Spheres, Triangles, Rods, Quadrilaterals, Polygons), and phase-resolved size analytics."
+    )
+elif is_light_mode:
     st.title("PhasePix: Quantitative Light Microscopy Emulsion Analyzer")
     st.markdown(
         "Automated brightfield & crystallized fat droplet segmentation, granulometry ($D[3,2], D[4,3]$), and coalescence network analytics."
@@ -10017,7 +10655,17 @@ else:
     else:
         # ── Standard single-pass (Emulsion) ──────────────────────────────────
         with st.spinner("Executing AI particle segmentation..."):
-            if is_light_mode and is_crystallized_mode and enable_multiscale_crystal:
+            if is_light_mode and is_self_shaping_mode:
+                masks = cached_segment_self_shaping_hybrid(
+                    image=analysis_img,
+                    base_diameter_px=eff_diameter,
+                    model_name=model_type,
+                    custom_model_path=custom_model_path,
+                    flow_threshold=float(flow_threshold),
+                    cellprob_threshold=float(cellprob_threshold),
+                    enable_clahe=enable_clahe,
+                )
+            elif is_light_mode and is_crystallized_mode and enable_multiscale_crystal:
                 # Two-scale hierarchical pass: intact large crystallized globules +
                 # small droplets, merged with shard rejection.
                 masks = cached_segment_crystallized_multiscale(
@@ -10083,6 +10731,22 @@ else:
             masks,
             overlap_thresh=0.60,
         )
+
+    if is_self_shaping_mode and not raw_df.empty and masks is not None and np.any(masks > 0):
+        _ss_desc_df = cached_compute_shape_descriptors(
+            mask=masks,
+            pixel_to_um_ratio=float(pixel_to_um_ratio),
+            raw_img=analysis_img,
+            schema_version=CURRENT_FEATURE_SCHEMA,
+        )
+        if not _ss_desc_df.empty and any(c not in _ss_desc_df.columns for c in SHAPE_DESCRIPTOR_COLUMNS):
+            _ss_desc_df = compute_shape_descriptors(
+                mask=masks,
+                pixel_to_um_ratio=float(pixel_to_um_ratio),
+                raw_img=analysis_img,
+            )
+        if not _ss_desc_df.empty:
+            raw_df = raw_df.merge(_ss_desc_df, on="id", how="left")
 
     # 3c. Two-Pass safety net: Pass 2 (fat detector) must never recreate air bubbles.
     #     Any auto Pass-2 object larger than max_fat_size that overlaps the cumulative
@@ -10150,6 +10814,10 @@ else:
             m["diameter_um"] = (
                 math.sqrt(4.0 * m["area_um2"] / math.pi) if m["area_um2"] > 0 else 0.0
             )
+        if m.get("rot_length_px"):
+            m["rot_length_um"] = float(m["rot_length_px"]) * float(pixel_to_um_ratio)
+        if m.get("rot_width_px"):
+            m["rot_width_um"] = float(m["rot_width_px"]) * float(pixel_to_um_ratio)
         manual_metrics_rows.append(m)
         manual_polys.append(item["polygon"])
 
@@ -10187,8 +10855,14 @@ else:
     )
 
     # 4. Spatial Phase Filtering & Classification (Colloid Chemistry Rules)
+    # Self-Shaping Emulsion retains elongated rods and sharp triangles (low circularity),
+    # so its solidity & geometry gates are evaluated inside classify_self_shaping_morphologies.
     partial_ids = set()
-    if not raw_df.empty:
+    if is_self_shaping_mode:
+        filtered_df = raw_df.copy()
+        filtered_masks = masks.copy()
+        in_bubble_vec = pd.Series(dtype=bool)
+    elif not raw_df.empty:
         overrides_dict = st.session_state.get("manual_phase_overrides", {})
         manual_air_ids = set()
         for item in saved_manual_items:
@@ -10343,7 +11017,7 @@ else:
     #    at ids that no longer exist -- the yellow/orange droplet overlay silently
     #    disappeared until a browser refresh.  Listing them here forces that exact run to
     #    rebuild the editor state and re-seed the overlays.
-    current_class_params = (
+    current_seg_or_range_params = (
         sample_type,
         float(min_air_size),
         float(max_air_size),
@@ -10358,14 +11032,55 @@ else:
         # different object ids, so the sticky editor state must be rebuilt.
         str(clsm_channel_mode or ""),
         round(float(fat_min_circularity), 3) if is_clsm_mode else 0.0,
+        str(emulsion_profile),
     )
-    if st.session_state.get("last_class_params") != current_class_params or st.session_state.pop("force_class_refresh", False):
-        st.session_state["last_class_params"] = current_class_params
+    current_ss_threshold_params = (
+        (
+            str(ss_engine_mode),
+            str(ss_selected_model_path or ""),
+            round(float(ss_ml_min_conf), 3),
+            int(ss_min_px),
+            round(float(ss_rod_ar), 3),
+            round(float(ss_tri_min), 3),
+            round(float(ss_quad_min), 3),
+            round(float(ss_min_solidity), 3),
+        )
+        if is_self_shaping_mode
+        else ()
+    )
+    _seg_id_params = (
+        sample_type,
+        round(float(eff_diameter), 1) if eff_diameter else 0.0,
+        int(crystal_smooth_strength),
+        bool(enable_multiscale_crystal),
+        str(clsm_channel_mode or ""),
+        str(emulsion_profile),
+    )
+    _seg_changed = st.session_state.get("last_class_params") != current_seg_or_range_params
+    _ss_id_seg_changed = st.session_state.get("last_ss_id_seg_params") != _seg_id_params
+    _ss_thresh_changed = st.session_state.get("last_ss_thresh_params") != current_ss_threshold_params
+    if _seg_changed or _ss_thresh_changed or st.session_state.pop("force_class_refresh", False):
+        st.session_state["last_class_params"] = current_seg_or_range_params
+        st.session_state["last_ss_id_seg_params"] = _seg_id_params
+        st.session_state["last_ss_thresh_params"] = current_ss_threshold_params
         editor_keys = [k for k in list(st.session_state.keys()) if str(k).startswith("particle_data_editor")]
         for k in editor_keys:
             del st.session_state[k]
-        # Clear overrides so Out-of-Range / Min-Max reclassification is not blocked
-        st.session_state["manual_phase_overrides"] = {}
+        # In Self-Shaping mode, adjusting min/max size debris filters alone does
+        # not regenerate segmentation IDs, so preserve auto-particle clicks.
+        _clear_auto_overrides = _ss_id_seg_changed if is_self_shaping_mode else _seg_changed
+        if _clear_auto_overrides:
+            # Keep overrides belonging to explicitly saved manual objects; clear stale auto overrides
+            _saved_mids = {
+                int(it["id"])
+                for it in st.session_state.get(manual_items_key, [])
+                if isinstance(it, dict) and it.get("id") is not None
+            }
+            st.session_state["manual_phase_overrides"] = {
+                k: v
+                for k, v in (st.session_state.get("manual_phase_overrides") or {}).items()
+                if int(k) in _saved_mids
+            }
         st.session_state["particle_editor_rev"] = int(st.session_state.get("particle_editor_rev", 0)) + 1
 
     # 7. Classify objects into phases based on Sample Type & Size Ranges
@@ -10373,7 +11088,78 @@ else:
     # ``"silica"`` - never ``"fat_particles"`` - and out-of-range objects stay
     # ``"Unclassified"``.
     _dispersed_phase = CLSM_PHASE_KEY if is_clsm_mode else "fat_particles"
-    if sample_type == "Emulsion":
+    _active_ss_ml_bundle: Optional[dict] = None
+    _active_ss_engine_label = "Rule-Based Physics + FFT (Zero-Shot)"
+    if is_self_shaping_mode:
+        if _ss_min_size_diag_slot is not None:
+            _sub_diag = compute_sub_resolution_diagnostics(
+                filtered_df,
+                pixel_to_um_ratio=float(pixel_to_um_ratio),
+                floor_px=8.0,
+            )
+            if _sub_diag["sub_floor_count"] == 0:
+                _ss_min_size_diag_slot.caption(
+                    "📊 Current image: **0** objects < 8 px."
+                )
+            else:
+                _rod_note = (
+                    f", {_sub_diag['tiny_rod_count']:,} tiny rods"
+                    if _sub_diag["tiny_rod_count"] > 0
+                    else ""
+                )
+                _ss_min_size_diag_slot.caption(
+                    f"📊 Current image: **{_sub_diag['sub_floor_count']:,}** objects < 8 px "
+                    f"(**{_sub_diag['irregular_sliver_pct']:.0f}%** irregular/unclassified slivers{_rod_note})"
+                )
+        if (
+            ss_engine_mode.startswith("🧠")
+            and ss_selected_model_path
+            and Path(ss_selected_model_path).exists()
+            and SHAPE_ML_AVAILABLE
+        ):
+            try:
+                _ml_mtime = float(Path(ss_selected_model_path).stat().st_mtime)
+                _active_ss_ml_bundle = get_cached_shape_ml_bundle(str(ss_selected_model_path), _ml_mtime)
+                classified_df = predict_with_shape_model(
+                    bundle=_active_ss_ml_bundle,
+                    df=filtered_df,
+                    min_size_um=float(min_fat_size),
+                    max_size_um=float(max_fat_size),
+                    pixel_to_um_ratio=float(pixel_to_um_ratio),
+                    min_classify_px=8.0,
+                    rod_min_ar=float(ss_rod_ar),
+                    min_confidence=float(ss_ml_min_conf),
+                )
+                _active_ss_engine_label = f"Trained Lab ML Model ({_active_ss_ml_bundle.get('model_name', 'custom')})"
+            except Exception as _ml_err:
+                st.warning(f"Lab ML model fallback to Zero-Shot rules: {_ml_err}", icon="⚠️")
+                _active_ss_ml_bundle = None
+                classified_df = classify_self_shaping_morphologies(
+                    filtered_df,
+                    pixel_to_um_ratio=float(pixel_to_um_ratio),
+                    min_size_um=float(min_fat_size),
+                    max_size_um=float(max_fat_size),
+                    min_classify_px=float(ss_min_px),
+                    min_solidity=float(ss_min_solidity),
+                    rod_min_ar=float(ss_rod_ar),
+                    tri_min_triangularity=float(ss_tri_min),
+                    quad_min_rectangularity=float(ss_quad_min),
+                    per_shape_min_um=None,
+                )
+        else:
+            classified_df = classify_self_shaping_morphologies(
+                filtered_df,
+                pixel_to_um_ratio=float(pixel_to_um_ratio),
+                min_size_um=float(min_fat_size),
+                max_size_um=float(max_fat_size),
+                min_classify_px=float(ss_min_px),
+                min_solidity=float(ss_min_solidity),
+                rod_min_ar=float(ss_rod_ar),
+                tri_min_triangularity=float(ss_tri_min),
+                quad_min_rectangularity=float(ss_quad_min),
+                per_shape_min_um=None,
+            )
+    elif sample_type == "Emulsion":
         classified_df = filtered_df.copy()
         if not classified_df.empty:
             in_fat = (
@@ -10453,7 +11239,7 @@ else:
 
     # Step 7 (After classify_by_size):
     # Rule 3 & Rule 4: Enforce 'adsorbed_fat' for all partial_ids inside bubbles, forbid outside
-    if not classified_df.empty:
+    if not classified_df.empty and not is_self_shaping_mode:
         if "in_bubble" not in classified_df.columns:
             # Recompute in_bubble if not already attached (vectorised centroid gather)
             cx_arr = np.clip(
@@ -10628,6 +11414,33 @@ else:
                         ~_air_df_pass["id"].isin(rejected_air_ids)
                     ].copy()
 
+    # Exclude Self-Shaping size-filtered debris BEFORE KPIs, tables, overlays, and exports
+    size_filtered_debris_count = 0
+    if is_self_shaping_mode and not classified_df.empty:
+        _sf_col = (
+            classified_df["size_filtered"].fillna(False).astype(bool)
+            if "size_filtered" in classified_df.columns
+            else pd.Series(False, index=classified_df.index)
+        )
+        _ex_col = (
+            classified_df["excluded"].fillna(False).astype(bool)
+            if "excluded" in classified_df.columns
+            else pd.Series(False, index=classified_df.index)
+        )
+        _sf_phase = (
+            classified_df["phase_class"].astype(str).str.strip().str.lower().eq("size_filtered")
+            if "phase_class" in classified_df.columns
+            else pd.Series(False, index=classified_df.index)
+        )
+        _debris_mask = _sf_col | _ex_col | _sf_phase
+        if bool(_debris_mask.any()):
+            size_filtered_debris_count = int(_debris_mask.sum())
+            _debris_ids = {int(v) for v in classified_df.loc[_debris_mask, "id"].tolist()}
+            classified_df = classified_df.loc[~_debris_mask].copy().reset_index(drop=True)
+            if filtered_masks is not None and isinstance(filtered_masks, np.ndarray) and _debris_ids:
+                filtered_masks = _lut_label_filter(filtered_masks, _debris_ids, keep=False)
+    st.session_state["_ss_debris_excluded_count"] = int(size_filtered_debris_count)
+
     # High-level statistics.  In CLSM the single dispersed phase is ``"silica"``;
     # it is counted through the same ``fat_count`` slot so every KPI card, PSD path
     # and export keeps working, while the label says "Silica Microspheres".
@@ -10785,6 +11598,9 @@ else:
             show_labels=bool(show_labels),
             ads_particles_df=ads_particles_df_global,
             is_clsm_mode=bool(is_clsm_mode),
+            self_shaping_visibility=self_shaping_visibility,
+            is_self_shaping_mode=bool(is_self_shaping_mode),
+            outline_only_spheres=bool(st.session_state.get("ss_outline_only_spheres", False)),
         )
     except TypeError:
         import importlib
@@ -10808,6 +11624,9 @@ else:
             show_labels=bool(show_labels),
             ads_particles_df=ads_particles_df_global,
             is_clsm_mode=bool(is_clsm_mode),
+            self_shaping_visibility=self_shaping_visibility,
+            is_self_shaping_mode=bool(is_self_shaping_mode),
+            outline_only_spheres=bool(st.session_state.get("ss_outline_only_spheres", False)),
         )
 
     # Apply burn-in scale bar if requested
@@ -10853,78 +11672,137 @@ else:
         subset = classified_df.loc[classified_df["phase_class"] == phase_key, "diameter_um"]
         return float(subset.mean()) if len(subset) else 0.0
 
-    show_mean_diam = sample_type in ("Emulsion", "Foam")
-    if sample_type == "Emulsion":
-        avg_diam = _phase_mean_diameter(CLSM_PHASE_KEY if is_clsm_mode else "fat_particles")
-    elif sample_type == "Foam":
-        avg_diam = _phase_mean_diameter("air_bubbles")
-    else:
+    def _format_shape_summary_for_ui(summary_frame: pd.DataFrame) -> pd.DataFrame:
+        """Format NaN moment diameters (D[3,2], D[4,3]) as '—' for UI display."""
+        if summary_frame is None or summary_frame.empty:
+            return summary_frame
+        disp = summary_frame.copy()
+        for _col in ("D[3,2] (µm)", "D[4,3] (µm)"):
+            if _col in disp.columns:
+                disp[_col] = disp[_col].apply(
+                    lambda v: f"{float(v):.2f}" if pd.notna(v) and np.isfinite(float(v)) else "—"
+                )
+        return disp
+
+    shape_summary_df = (
+        summarize_self_shaping_classes(classified_df)
+        if is_self_shaping_mode
+        else pd.DataFrame()
+    )
+
+    if is_self_shaping_mode:
+        _ss_phase_lower = (
+            classified_df["phase_class"].astype(str).str.strip().str.lower()
+            if (not classified_df.empty and "phase_class" in classified_df.columns)
+            else pd.Series(dtype=str)
+        )
+        _ss_counts = {
+            cls_key: int((_ss_phase_lower == cls_key).sum())
+            for cls_key in SELF_SHAPING_CLASSES
+        }
+        _ss_card_specs = [
+            ("🔵 Spheres", _ss_counts["sphere"]),
+            ("🟢 Triangles", _ss_counts["triangle"]),
+            ("🔴 Rods", _ss_counts["rod"]),
+            ("🟠 Quadrilaterals", _ss_counts["quadrilateral"]),
+            ("🟣 Polygons", _ss_counts["polygon"]),
+        ]
+        n_ss_cols = 6 + (1 if unclass_count > 0 else 0)
+        ss_cols = st.columns(n_ss_cols)
+        ss_cols[0].metric("Total Objects", f"{total_objects:,}")
+        for idx, (card_lbl, card_cnt) in enumerate(_ss_card_specs, start=1):
+            ss_cols[idx].metric(
+                card_lbl,
+                f"{card_cnt:,}",
+                f"{(card_cnt / max(total_objects, 1) * 100):.1f}%",
+            )
+        if unclass_count > 0:
+            ss_cols[6].metric(
+                "🟤 Unclassified",
+                f"{unclass_count:,}",
+                f"{(unclass_count / max(total_objects, 1) * 100):.1f}%",
+            )
+        if size_filtered_debris_count > 0:
+            st.caption(
+                f"🧹 Excluded by size range (< {min_fat_size:.2f} or > {max_fat_size:.2f} µm): "
+                f"{size_filtered_debris_count:,} debris objects"
+            )
+        show_mean_diam = False
         avg_diam = 0.0
-
-    show_adsorbed_card = (adsorbed_fat_count > 0)
-
-    # Dynamic column counting (Drop Air Bubbles card for Emulsion entirely)
-    base_cols = 2 if sample_type in ("Emulsion", "Foam") else 3
-    metric_cols = base_cols + (1 if unclass_count > 0 else 0) + (1 if show_mean_diam else 0) + (1 if show_adsorbed_card else 0)
-    cols = st.columns(metric_cols)
-
-    c_idx = 0
-    cols[c_idx].metric("Total Objects", f"{total_objects:,}")
-    c_idx += 1
-
-    if sample_type == "Emulsion":
-        if is_clsm_mode:
-            fat_label = "Silica Microspheres"
-        elif is_light_mode:
-            fat_label = "Fat Droplets"
-        else:
-            fat_label = "Fat Particles"
-        cols[c_idx].metric(
-            fat_label,
-            f"{fat_count:,}",
-            f"{(fat_count / max(total_objects, 1) * 100):.1f}%",
-        )
-        c_idx += 1
-    elif sample_type == "Foam":
-        cols[c_idx].metric(
-            "Air Bubbles",
-            f"{air_count:,}",
-            f"{(air_count / max(total_objects, 1) * 100):.1f}%",
-        )
-        c_idx += 1
+        show_adsorbed_card = False
     else:
-        cols[c_idx].metric(
-            "Air Bubbles",
-            f"{air_count:,}",
-            f"{(air_count / max(total_objects, 1) * 100):.1f}%",
-        )
-        c_idx += 1
-        cols[c_idx].metric(
-            "Fat Particles",
-            f"{fat_count:,}",
-            f"{(fat_count / max(total_objects, 1) * 100):.1f}%",
-        )
+        show_mean_diam = sample_type in ("Emulsion", "Foam")
+        if sample_type == "Emulsion":
+            avg_diam = _phase_mean_diameter(CLSM_PHASE_KEY if is_clsm_mode else "fat_particles")
+        elif sample_type == "Foam":
+            avg_diam = _phase_mean_diameter("air_bubbles")
+        else:
+            avg_diam = 0.0
+
+        show_adsorbed_card = (adsorbed_fat_count > 0)
+
+        # Dynamic column counting (Drop Air Bubbles card for Emulsion entirely)
+        base_cols = 2 if sample_type in ("Emulsion", "Foam") else 3
+        metric_cols = base_cols + (1 if unclass_count > 0 else 0) + (1 if show_mean_diam else 0) + (1 if show_adsorbed_card else 0)
+        cols = st.columns(metric_cols)
+
+        c_idx = 0
+        cols[c_idx].metric("Total Objects", f"{total_objects:,}")
         c_idx += 1
 
-    if unclass_count > 0:
-        cols[c_idx].metric(
-            "Unclassified",
-            f"{unclass_count:,}",
-            f"{(unclass_count / max(total_objects, 1) * 100):.1f}%",
-        )
-        c_idx += 1
+        if sample_type == "Emulsion":
+            if is_clsm_mode:
+                fat_label = "Silica Microspheres"
+            elif is_light_mode:
+                fat_label = "Fat Droplets"
+            else:
+                fat_label = "Fat Particles"
+            cols[c_idx].metric(
+                fat_label,
+                f"{fat_count:,}",
+                f"{(fat_count / max(total_objects, 1) * 100):.1f}%",
+            )
+            c_idx += 1
+        elif sample_type == "Foam":
+            cols[c_idx].metric(
+                "Air Bubbles",
+                f"{air_count:,}",
+                f"{(air_count / max(total_objects, 1) * 100):.1f}%",
+            )
+            c_idx += 1
+        else:
+            cols[c_idx].metric(
+                "Air Bubbles",
+                f"{air_count:,}",
+                f"{(air_count / max(total_objects, 1) * 100):.1f}%",
+            )
+            c_idx += 1
+            cols[c_idx].metric(
+                "Fat Particles",
+                f"{fat_count:,}",
+                f"{(fat_count / max(total_objects, 1) * 100):.1f}%",
+            )
+            c_idx += 1
 
-    if show_adsorbed_card:
-        cols[c_idx].metric(
-            "Adsorbed Fat",
-            f"{adsorbed_fat_count:,}",
-            "Excluded from PSD",
-        )
-        c_idx += 1
+        if unclass_count > 0:
+            cols[c_idx].metric(
+                "Unclassified",
+                f"{unclass_count:,}",
+                f"{(unclass_count / max(total_objects, 1) * 100):.1f}%",
+            )
+            c_idx += 1
 
-    if show_mean_diam:
-        cols[c_idx].metric("Mean Diameter", f"{avg_diam:.2f} µm")
-        c_idx += 1
+        if show_adsorbed_card:
+            cols[c_idx].metric(
+                "Adsorbed Fat",
+                f"{adsorbed_fat_count:,}",
+                "Excluded from PSD",
+            )
+            c_idx += 1
+
+        if show_mean_diam:
+            cols[c_idx].metric("Mean Diameter", f"{avg_diam:.2f} µm")
+            c_idx += 1
 
     # ---------------- 🪄 AI PARAMETER ADVISOR REVIEW CARD ----------------
     _autotune_proposal = st.session_state.get("autotune_proposal")
@@ -10937,8 +11815,15 @@ else:
             # so switching the mode invalidates the card instead of applying
             # parameters that belong to a different phase recipe.
             and (
-                bool(_autotune_proposal.get("is_light_mode"))
-                or str(_autotune_proposal.get("sample_type", sample_type)) == str(sample_type)
+                (
+                    bool(_autotune_proposal.get("is_light_mode"))
+                    and bool(str(_autotune_proposal.get("light_profile", "")).startswith("🔷"))
+                    == bool(is_self_shaping_mode)
+                )
+                or (
+                    not bool(_autotune_proposal.get("is_light_mode"))
+                    and str(_autotune_proposal.get("sample_type", sample_type)) == str(sample_type)
+                )
             )
         )
         if not _proposal_matches_image:
@@ -11066,15 +11951,10 @@ else:
     if not active_tab:
         active_tab = _default_tab
 
-    # Tab-transition tracking: entering 🖌️ Manual Correction bumps the canvas reset
-    # counter so the drawable canvas re-renders its (inline) background immediately
-    # instead of waiting for an asynchronous media load.
+    # Track active tab without bumping manual_canvas_ver (bumping the version on tab
+    # entry triggers Fabric loadFromJSON/clear and causes the 2-click canvas bug).
     if st.session_state.get("_last_active_tab") != active_tab:
         st.session_state["_last_active_tab"] = active_tab
-        if active_tab == "🖌️ Manual Correction":
-            st.session_state["manual_canvas_ver"] = (
-                int(st.session_state.get("manual_canvas_ver", 0)) + 1
-            )
 
     # Active Smart Box SAM backbone (persisted across tabs for the session manifest).
     _sam_backbone_state = str(st.session_state.get("sam_backbone_select", "vit_b"))
@@ -11265,15 +12145,35 @@ else:
                             del st.session_state[k]
                         st.rerun()
             else:
-                editor_df = classified_df[[
-                    "id", "phase_class", "diameter_um", "area_um2", "circularity", "mean_intensity"
-                ]].copy()
+                if is_self_shaping_mode:
+                    _ed_cols = [
+                        c
+                        for c in (
+                            "id",
+                            "phase_class",
+                            "shape_confidence",
+                            "diameter_um",
+                            "area_um2",
+                            "rot_aspect_ratio",
+                            "circularity",
+                            "solidity",
+                            "mean_intensity",
+                        )
+                        if c in classified_df.columns
+                    ]
+                    editor_df = classified_df[_ed_cols].copy()
+                else:
+                    editor_df = classified_df[[
+                        "id", "phase_class", "diameter_um", "area_um2", "circularity", "mean_intensity"
+                    ]].copy()
                 editor_df.insert(0, "Excluded", False)
 
                 # Single-phase modes only expose their physically possible phases
                 if is_clsm_mode:
                     # CLSM: the dispersed phase is silica, never fat.
                     phase_class_options = [CLSM_PHASE_KEY, "Unclassified"]
+                elif is_self_shaping_mode:
+                    phase_class_options = [*SELF_SHAPING_CLASSES, "Unclassified"]
                 elif is_emulsion_ui:
                     phase_class_options = ["fat_particles", "Unclassified"]
                 elif sample_type == "Foam":
@@ -11396,27 +12296,46 @@ else:
                     )
                     edited_table = editor_view
                 else:
+                    _ed_col_cfg = {
+                        "Excluded": st.column_config.CheckboxColumn(
+                            "Excluded",
+                            help="Check to mark this particle for deletion as an artifact.",
+                            default=False,
+                        ),
+                        "id": st.column_config.NumberColumn("ID", format="%d", disabled=True),
+                        "phase_class": st.column_config.SelectboxColumn(
+                            "Phase Class",
+                            help="Manually reclassify this object (options depend on the selected Sample Type).",
+                            options=phase_class_options,
+                            required=True,
+                        ),
+                        "diameter_um": st.column_config.NumberColumn("Diameter (µm)", format="%.2f", disabled=True),
+                        "area_um2": st.column_config.NumberColumn("Area (µm²)", format="%.2f", disabled=True),
+                        "circularity": st.column_config.NumberColumn("Circularity", format="%.2f", disabled=True),
+                        "mean_intensity": st.column_config.NumberColumn("Intensity", format="%.1f", disabled=True),
+                    }
+                    if "shape_confidence" in editor_view.columns:
+                        _ed_col_cfg["shape_confidence"] = st.column_config.NumberColumn(
+                            "Confidence (%)",
+                            format="%.1f%%",
+                            disabled=True,
+                            help="Method 1 soft competitive shape classification confidence (0–100%).",
+                        )
+                    if "rot_aspect_ratio" in editor_view.columns:
+                        _ed_col_cfg["rot_aspect_ratio"] = st.column_config.NumberColumn(
+                            "AR (L/W)", format="%.2f", disabled=True
+                        )
+                    if "solidity" in editor_view.columns:
+                        _ed_col_cfg["solidity"] = st.column_config.NumberColumn(
+                            "Solidity", format="%.2f", disabled=True
+                        )
+                    _ed_disabled = [
+                        c for c in editor_view.columns if c not in ("Excluded", "phase_class")
+                    ]
                     edited_table = st.data_editor(
                         editor_view,
-                        column_config={
-                            "Excluded": st.column_config.CheckboxColumn(
-                                "Excluded",
-                                help="Check to mark this particle for deletion as an artifact.",
-                                default=False,
-                            ),
-                            "id": st.column_config.NumberColumn("ID", format="%d", disabled=True),
-                            "phase_class": st.column_config.SelectboxColumn(
-                                "Phase Class",
-                                help="Manually reclassify this object (options depend on the selected Sample Type).",
-                                options=phase_class_options,
-                                required=True,
-                            ),
-                            "diameter_um": st.column_config.NumberColumn("Diameter (µm)", format="%.2f", disabled=True),
-                            "area_um2": st.column_config.NumberColumn("Area (µm²)", format="%.2f", disabled=True),
-                            "circularity": st.column_config.NumberColumn("Circularity", format="%.2f", disabled=True),
-                            "mean_intensity": st.column_config.NumberColumn("Intensity", format="%.1f", disabled=True),
-                        },
-                        disabled=["id", "diameter_um", "area_um2", "circularity", "mean_intensity"],
+                        column_config=_ed_col_cfg,
+                        disabled=_ed_disabled,
                         hide_index=True,
                         height=320,
                         use_container_width=True,
@@ -11430,10 +12349,36 @@ else:
                     if "in_bubble" in unclass_df.columns:
                         unclass_in_bub = unclass_df[unclass_df["in_bubble"] == True]
                         unclass_out_bub = unclass_df[unclass_df["in_bubble"] == False]
-                    else:
-                        in_bub_mask_unclass = unclass_df.apply(_centroid_in_bubble, axis=1)
+                    elif (
+                        not unclass_df.empty
+                        and isinstance(combined_bubble_mask, np.ndarray)
+                        and combined_bubble_mask.any()
+                        and {"centroid_x", "centroid_y"}.issubset(unclass_df.columns)
+                    ):
+                        _u_cx = np.clip(
+                            np.rint(
+                                pd.to_numeric(unclass_df["centroid_x"], errors="coerce")
+                                .fillna(0.0)
+                                .to_numpy(dtype=float)
+                            ).astype(np.intp),
+                            0,
+                            combined_bubble_mask.shape[1] - 1,
+                        )
+                        _u_cy = np.clip(
+                            np.rint(
+                                pd.to_numeric(unclass_df["centroid_y"], errors="coerce")
+                                .fillna(0.0)
+                                .to_numpy(dtype=float)
+                            ).astype(np.intp),
+                            0,
+                            combined_bubble_mask.shape[0] - 1,
+                        )
+                        in_bub_mask_unclass = combined_bubble_mask[_u_cy, _u_cx]
                         unclass_in_bub = unclass_df[in_bub_mask_unclass]
                         unclass_out_bub = unclass_df[~in_bub_mask_unclass]
+                    else:
+                        unclass_in_bub = unclass_df.iloc[0:0]
+                        unclass_out_bub = unclass_df
 
                     n_unclass_in_bub = len(unclass_in_bub)
                     n_unclass_out_bub = len(unclass_out_bub)
@@ -11469,6 +12414,45 @@ else:
                                     del st.session_state[k]
                                 st.rerun()
                         with c_col2:
+                            if st.button(
+                                f"🗑️ Delete All Unclassified ({unclass_count})",
+                                use_container_width=True,
+                                help="Removes all Unclassified particles as artifacts.",
+                            ):
+                                unclass_ids = set(unclass_df["id"].tolist())
+                                if "interactive_excluded_ids" not in st.session_state:
+                                    st.session_state["interactive_excluded_ids"] = set()
+                                st.session_state["interactive_excluded_ids"].update(unclass_ids)
+                                editor_keys = [k for k in list(st.session_state.keys()) if str(k).startswith("particle_data_editor")]
+                                for k in editor_keys:
+                                    del st.session_state[k]
+                                st.rerun()
+                    elif is_self_shaping_mode:
+                        ss_col0, ss_col1, ss_col2 = st.columns([1.0, 1.3, 1.0])
+                        with ss_col0:
+                            _ss_bulk_target = st.selectbox(
+                                "Target Shape",
+                                options=list(SELF_SHAPING_CLASSES),
+                                index=0,
+                                key="ss_bulk_unclass_target",
+                            )
+                        with ss_col1:
+                            st.write("")
+                            if st.button(
+                                f"🔷 Assign All Unclassified ({unclass_count}) → {_ss_bulk_target}",
+                                use_container_width=True,
+                                help="Reclassifies every Unclassified object to the selected geometric class.",
+                            ):
+                                if "manual_phase_overrides" not in st.session_state:
+                                    st.session_state["manual_phase_overrides"] = {}
+                                for u_id in unclass_df["id"]:
+                                    st.session_state["manual_phase_overrides"][int(u_id)] = _ss_bulk_target
+                                editor_keys = [k for k in list(st.session_state.keys()) if str(k).startswith("particle_data_editor")]
+                                for k in editor_keys:
+                                    del st.session_state[k]
+                                st.rerun()
+                        with ss_col2:
+                            st.write("")
                             if st.button(
                                 f"🗑️ Delete All Unclassified ({unclass_count})",
                                 use_container_width=True,
@@ -11605,9 +12589,13 @@ else:
                             grp_target = st.selectbox(
                                 "Assign to",
                                 options=(
-                                    ["fat_particles", "Delete"]
-                                    if is_emulsion_ui
-                                    else ["fat_particles", "adsorbed_fat", "air_bubbles", "Delete"]
+                                    [*SELF_SHAPING_CLASSES, "Delete"]
+                                    if is_self_shaping_mode
+                                    else (
+                                        ["fat_particles", "Delete"]
+                                        if is_emulsion_ui
+                                        else ["fat_particles", "adsorbed_fat", "air_bubbles", "Delete"]
+                                    )
                                 ),
                                 index=0,
                                 key="grp_unclass_target",
@@ -11682,6 +12670,778 @@ else:
                     st.caption(
                         f"✏️ Reclassified {len(st.session_state['manual_phase_overrides'])} particles: "
                         f"`{dict(list(st.session_state['manual_phase_overrides'].items())[:4])}`"
+                    )
+
+        if is_self_shaping_mode and not classified_df.empty:
+            _studio_expanded = bool(
+                st.session_state.get("open_shape_training_studio", False)
+            )
+            with st.expander(
+                "🖼️ Visual QC & Few-Shot Shape Training Studio",
+                expanded=_studio_expanded,
+            ):
+                if not st.session_state.get("ss_ml_active_series_name"):
+                    st.session_state["ss_ml_active_series_name"] = get_latest_series_name(
+                        DEFAULT_SELF_SHAPING_MODELS_DIR
+                    )
+                st.session_state["ss_ml_studio_series_input"] = str(
+                    st.session_state["ss_ml_active_series_name"]
+                )
+
+                _folder_paths = (
+                    available_images
+                    if (input_source == "From 'images/' folder" and available_images)
+                    else []
+                )
+                _curr_folder_idx = -1
+                for _fi, _fp in enumerate(_folder_paths):
+                    if _fp.name == image_name:
+                        _curr_folder_idx = _fi
+                        break
+
+                _top_c1, _top_c2, _top_c3, _top_c4 = st.columns([1.5, 1.15, 0.7, 0.7])
+                with _top_c1:
+                    st.text_input(
+                        "Model / Emulsion Series Name",
+                        key="ss_ml_studio_series_input",
+                        on_change=_sync_ss_series_from_studio,
+                        help=(
+                            "Persists across image switches. Saves verified particles to "
+                            "`self_shaping_models/<name>_bank.csv` and trains `<name>.joblib`."
+                        ),
+                    )
+                _safe_series_name = sanitize_model_name(
+                    st.session_state.get("ss_ml_active_series_name")
+                    or get_latest_series_name(DEFAULT_SELF_SHAPING_MODELS_DIR)
+                )
+                _bank_path = get_bank_path(_safe_series_name, DEFAULT_SELF_SHAPING_MODELS_DIR)
+                _bank_df, _n_auto_backfilled = backfill_image_features_in_bank(
+                    _bank_path, image_name, classified_df
+                )
+                _verified_map = get_verified_ids_for_image(_bank_df, image_name)
+                _bank_img_info = summarize_bank_images(
+                    _bank_df,
+                    folder_image_names=[p.name for p in _folder_paths],
+                )
+                _missing_by_img = find_images_missing_features(_bank_df)
+
+                with _top_c2:
+                    st.write("")
+                    _pop_label = (
+                        f"📁 Images in Bank: {_bank_img_info['n_folder_images_in_bank']} / {_bank_img_info['n_folder_images_total']}"
+                        if _folder_paths
+                        else f"📁 Images in Bank: {_bank_img_info['n_bank_images_total']}"
+                    )
+                    with st.popover(_pop_label, use_container_width=True):
+                        st.caption(f"Bank: `{_bank_path.name}`")
+                        if _bank_img_info["per_image_counts"]:
+                            st.dataframe(
+                                pd.DataFrame(_bank_img_info["per_image_counts"]).rename(
+                                    columns={"image_name": "Image", "samples": "Samples"}
+                                ),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                        else:
+                            st.info("No verified images saved in this bank yet.")
+                with _top_c3:
+                    st.write("")
+                    if st.button(
+                        "⬅️ Prev Image",
+                        use_container_width=True,
+                        disabled=(_curr_folder_idx <= 0),
+                        key="ss_studio_prev_img",
+                        help="Load the previous micrograph in the folder without resetting your bank name.",
+                    ):
+                        st.session_state["_pending_switch_image_path"] = _folder_paths[_curr_folder_idx - 1]
+                        st.rerun()
+                with _top_c4:
+                    st.write("")
+                    if st.button(
+                        "Next Image ➡️",
+                        use_container_width=True,
+                        disabled=(_curr_folder_idx < 0 or _curr_folder_idx >= len(_folder_paths) - 1),
+                        key="ss_studio_next_img",
+                        help="Load the next micrograph in the folder without resetting your bank name.",
+                    ):
+                        st.session_state["_pending_switch_image_path"] = _folder_paths[_curr_folder_idx + 1]
+                        st.rerun()
+
+                # Live compact horizontal Class Readiness Counter across all 6 classes
+                _readiness_df = build_class_readiness_table(_bank_df)
+                _cls_icon_map = {
+                    "sphere": "🔵 Sphere",
+                    "triangle": "🟢 Triangle",
+                    "rod": "🔴 Rod",
+                    "quadrilateral": "🟠 Quad",
+                    "polygon": "🟣 Polygon",
+                    "Unclassified": "🟤 Unclassified",
+                }
+                _badge_parts = []
+                for _, _rr in _readiness_df.iterrows():
+                    _ck = str(_rr["Class Key"])
+                    _cn = int(_rr["Samples (n)"])
+                    _tl = "🟢" if _cn >= 20 else ("🟡" if _cn >= 10 else "🔴")
+                    _badge_parts.append(f"{_cls_icon_map.get(_ck, _ck)}: **{_cn}** {_tl}")
+                st.markdown(
+                    " | ".join(_badge_parts)
+                    + f" &nbsp;·&nbsp; **Total: {len(_bank_df):,}** across **{_bank_img_info['n_bank_images_total']}** image(s)"
+                )
+                st.caption(
+                    "Note: Segmentation (Cellpose cyto2 + Dark-Rim) stays fixed; here you verify "
+                    "particle shapes to train a calibrated **Soft-Voting Ensemble** "
+                    "(ExtraTrees + RBF-SVM + LogisticRegression, `.joblib`) on **31** geometric, facet & optical descriptors."
+                )
+                with st.container():
+                    if _n_auto_backfilled > 0:
+                        st.info(
+                            f"⚡ Auto-refreshed **{_n_auto_backfilled}** bank row(s) for `{image_name}` "
+                            "with **P95–P5** optical/facet features (verified labels preserved)!",
+                            icon="⚡",
+                        )
+                    if _missing_by_img:
+                        _miss_parts = [
+                            f"**{cnt}** in `{fn}`" for fn, cnt in _missing_by_img.items()
+                        ]
+                        st.info(
+                            "⚡ Bank rows needing 1-click visit to upgrade to **P95–P5** optical/facet scaling: "
+                            + ", ".join(_miss_parts)
+                            + " — open each image once to auto-refresh (verified labels preserved)!",
+                            icon="ℹ️",
+                        )
+
+                    _studio_flash = st.session_state.pop("_ss_ml_hub_flash", None)
+                    if _studio_flash:
+                        st.success(_studio_flash, icon="✅")
+
+                # Filter & Pagination Row
+                _f_c1, _f_c2, _f_c3, _f_c4 = st.columns([1.65, 0.7, 0.85, 1.25])
+                with _f_c1:
+                    qc_target_opt = st.selectbox(
+                        "Shape / QC Subset",
+                        options=[
+                            "🟢 Triangles",
+                            "🔴 Rods",
+                            "🟠 Quadrilaterals",
+                            "🟣 Polygons",
+                            "🟤 Unclassified (Largest)",
+                            "⚠️ Lowest Confidence (Best for Active Learning)",
+                            "🔵 Spheres",
+                        ],
+                        index=0,
+                        key="ss_qc_target",
+                    )
+                with _f_c2:
+                    cards_per_page = int(
+                        st.selectbox(
+                            "Cards per Page",
+                            options=[12, 18, 24],
+                            index=0,
+                            key="ss_studio_per_page",
+                        )
+                    )
+                with _f_c4:
+                    st.write("")
+                    hide_verified_bank = st.checkbox(
+                        "Hide particles already in Training Bank",
+                        value=True,
+                        key="ss_studio_hide_verified",
+                        help="Hides particles already saved in this bank so each verification pass advances cleanly.",
+                    )
+
+                _qc_work = classified_df.copy()
+                if "size_filtered" in _qc_work.columns:
+                    _qc_work = _qc_work[~_qc_work["size_filtered"].fillna(False).astype(bool)]
+                if "excluded" in _qc_work.columns:
+                    _qc_work = _qc_work[~_qc_work["excluded"].fillna(False).astype(bool)]
+                _qc_phases_l = _qc_work["phase_class"].astype(str).str.lower()
+                _qc_work = _qc_work[_qc_phases_l != "size_filtered"].copy()
+                _qc_phases_l = _qc_work["phase_class"].astype(str).str.lower()
+                _tc_low = str(qc_target_opt).lower()
+
+                if "lowest" in _tc_low or "conf" in _tc_low:
+                    _in_ss = _qc_phases_l.isin(list(SELF_SHAPING_RGB.keys()))
+                    _qc_sub = _qc_work[_in_ss].copy() if bool(_in_ss.any()) else _qc_work.copy()
+                    if "shape_confidence" in _qc_sub.columns:
+                        _scols = ["shape_confidence", "area_um2"] if "area_um2" in _qc_sub.columns else ["shape_confidence"]
+                        _sasc = [True, False] if "area_um2" in _qc_sub.columns else [True]
+                        _qc_sub = _qc_sub.sort_values(by=_scols, ascending=_sasc)
+                elif "unclassified" in _tc_low:
+                    _qc_sub = _qc_work[_qc_phases_l == "unclassified"].copy()
+                    if "area_um2" in _qc_sub.columns:
+                        _qc_sub = _qc_sub.sort_values(by="area_um2", ascending=False)
+                else:
+                    _matched_k = next(
+                        (sk for sk in SELF_SHAPING_CLASSES if sk in _tc_low),
+                        "triangle",
+                    )
+                    _qc_sub = _qc_work[_qc_phases_l == _matched_k].copy()
+                    if "area_um2" in _qc_sub.columns:
+                        _qc_sub = _qc_sub.sort_values(by="area_um2", ascending=False)
+
+                _total_subset_all = int(len(_qc_sub))
+                if hide_verified_bank and _verified_map and not _qc_sub.empty:
+                    _qc_sub = _qc_sub[~_qc_sub["id"].isin(_verified_map.keys())].copy()
+                _qc_sub = _qc_sub.reset_index(drop=True)
+
+                _total_pages = max(1, int(math.ceil(max(len(_qc_sub), 1) / float(cards_per_page))))
+                _page_state_key = f"ss_studio_page_{clean_stem}"
+                _filter_tracker_key = f"_last_ss_studio_filter_{clean_stem}"
+                _curr_filter_sig = (str(qc_target_opt), bool(hide_verified_bank), int(cards_per_page))
+                if st.session_state.get(_filter_tracker_key) != _curr_filter_sig:
+                    st.session_state[_filter_tracker_key] = _curr_filter_sig
+                    st.session_state[_page_state_key] = 1
+                elif int(st.session_state.get(_page_state_key, 1)) > _total_pages:
+                    st.session_state[_page_state_key] = _total_pages
+
+                with _f_c3:
+                    _curr_page = int(
+                        st.selectbox(
+                            "Page",
+                            options=list(range(1, _total_pages + 1)),
+                            format_func=lambda p_i: f"Page {p_i} of {_total_pages}",
+                            key=_page_state_key,
+                        )
+                    )
+
+                _start_idx = (_curr_page - 1) * cards_per_page
+                _page_df = _qc_sub.iloc[_start_idx : _start_idx + cards_per_page].reset_index(drop=True)
+
+                _OVERLAY_UI_TO_MODE = {
+                    "🎨 Fill + Outline": "fill_and_outline",
+                    "⭕ Outline Only": "outline_only",
+                    "👁️ Raw": "raw",
+                }
+                _overlay_ui_choice = st.radio(
+                    "👁️ Card Overlay",
+                    options=list(_OVERLAY_UI_TO_MODE.keys()),
+                    index=1,
+                    horizontal=True,
+                    key="ss_studio_card_overlay_radio",
+                    help="Instantly toggle interior tint and contour lines on all verification cards without losing current dropdown selections.",
+                )
+                _studio_overlay_mode = _OVERLAY_UI_TO_MODE.get(
+                    _overlay_ui_choice, "outline_only"
+                )
+                if _studio_overlay_mode == "raw":
+                    st.caption(
+                        "⚠️ **Raw mode hides mask boundaries** — verify contours in **Outline Only** "
+                        "before saving labels so broken masks are skipped."
+                    )
+                st.caption(
+                    "Labeling rule: pick one of the 5 shapes for cleanly segmented particles • "
+                    "pick **Unclassified (Artifact)** for background pockets, debris, or fused blobs "
+                    "(teaches the model to reject them) • pick **Skip** if a real particle has a broken/cut mask."
+                )
+
+                _CARD_DISPLAY_TO_KEY = {
+                    "🔵 sphere": "sphere",
+                    "🟢 triangle": "triangle",
+                    "🔴 rod": "rod",
+                    "🟠 quadrilateral": "quadrilateral",
+                    "🟣 polygon": "polygon",
+                    "🟤 Unclassified (Artifact / Train to Reject)": "Unclassified",
+                    "⏭️ Skip (Bad Contour / Don't Train)": "__skip__",
+                }
+                _KEY_TO_CARD_DISPLAY = {
+                    v: k for k, v in _CARD_DISPLAY_TO_KEY.items() if v != "__skip__"
+                }
+                _CARD_LABEL_OPTIONS = list(_CARD_DISPLAY_TO_KEY.keys())
+
+                if _page_df.empty:
+                    if _total_subset_all > 0 and hide_verified_bank:
+                        st.info(
+                            f"All {_total_subset_all:,} particle(s) in `{qc_target_opt}` on `{image_name}` "
+                            "are already verified in the Training Bank. Uncheck `Hide particles already in Training Bank` "
+                            "or switch subset / image."
+                        )
+                    else:
+                        st.info(f"No particles currently match `{qc_target_opt}` on `{image_name}`.")
+                else:
+                    # Precompute find_objects slices once for O(page) fast crop extraction
+                    _studio_slices = None
+                    if isinstance(padded_masks, np.ndarray) and padded_masks.size > 0:
+                        _m2d_st = padded_masks.squeeze() if padded_masks.ndim == 3 else padded_masks
+                        _m2d_int = _m2d_st if np.issubdtype(_m2d_st.dtype, np.integer) else _m2d_st.astype(np.int32)
+                        if int(_m2d_int.max()) > 0:
+                            _studio_slices = find_objects(_m2d_int)
+                    else:
+                        _m2d_int = None
+
+                    _cols_per_row = 4 if cards_per_page == 12 else 6
+                    _page_records = _page_df.to_dict(orient="records")
+
+                    with st.form(key="ss_qc_verify_form"):
+                        _card_selections: dict[int, Tuple[str, str, dict]] = {}
+                        for _row_start in range(0, len(_page_records), _cols_per_row):
+                            _grid_cols = st.columns(_cols_per_row)
+                            for _c_i, _rec in enumerate(_page_records[_row_start : _row_start + _cols_per_row]):
+                                _pid = int(_rec["id"])
+                                _curr_cls = str(_rec.get("phase_class", "Unclassified"))
+                                _curr_norm = (
+                                    _curr_cls.lower()
+                                    if _curr_cls.lower() in SELF_SHAPING_CLASSES
+                                    else "Unclassified"
+                                )
+                                _d_um = float(_rec.get("diameter_um", 0.0) or 0.0)
+                                _conf_v = float(_rec.get("shape_confidence", 0.0) or 0.0)
+                                _cx_f = _rec.get("centroid_x")
+                                _cy_f = _rec.get("centroid_y")
+                                _fb_cent = (
+                                    (float(_cx_f), float(_cy_f))
+                                    if (_cx_f is not None and _cy_f is not None and pd.notna(_cx_f) and pd.notna(_cy_f))
+                                    else None
+                                )
+                                _thumb = render_single_particle_crop(
+                                    raw_img=base_display_img,
+                                    mask=_m2d_int,
+                                    pid=_pid,
+                                    phase_class=_curr_norm,
+                                    crop_size=140,
+                                    pad_ratio=0.45,
+                                    slices=_studio_slices,
+                                    manual_polygons=active_manual_polygons,
+                                    fallback_centroid=_fb_cent,
+                                    overlay_mode=_studio_overlay_mode,
+                                )
+                                with _grid_cols[_c_i]:
+                                    st.image(_thumb, **_FULL_WIDTH_IMAGE_KWARGS)
+                                    _ver_tag = " · ✅ Verified" if _pid in _verified_map else ""
+                                    st.caption(f"**#{_pid}** · {_d_um:.1f} µm · {_conf_v:.0f}%{_ver_tag}")
+                                    _def_disp = _KEY_TO_CARD_DISPLAY.get(
+                                        _curr_norm,
+                                        "🟤 Unclassified (Artifact / Train to Reject)",
+                                    )
+                                    _def_idx = _CARD_LABEL_OPTIONS.index(_def_disp)
+                                    _chosen_lbl = st.selectbox(
+                                        f"Label #{_pid}",
+                                        options=_CARD_LABEL_OPTIONS,
+                                        index=_def_idx,
+                                        key=f"ss_card_sel_{clean_stem}_{_pid}_{_curr_norm}",
+                                        label_visibility="collapsed",
+                                    )
+                                    _card_selections[_pid] = (_curr_norm, str(_chosen_lbl), _rec)
+
+                        _submit_verify = st.form_submit_button(
+                            f"✅ Verify & Save All {len(_page_records)} Cards on This Page to Training Bank",
+                            type="primary",
+                            use_container_width=True,
+                        )
+
+                    if _submit_verify:
+                        _n_changed = 0
+                        _n_confirmed = 0
+                        _n_skipped = 0
+                        _rows_for_bank: list[dict] = []
+                        if "manual_phase_overrides" not in st.session_state:
+                            st.session_state["manual_phase_overrides"] = {}
+
+                        for _pid, (_orig_cls, _chosen_cls, _rec) in _card_selections.items():
+                            _mapped_cls = _CARD_DISPLAY_TO_KEY.get(_chosen_cls, "__skip__")
+                            if _mapped_cls == "__skip__":
+                                _n_skipped += 1
+                                continue
+
+                            if _mapped_cls != _orig_cls:
+                                st.session_state["manual_phase_overrides"][int(_pid)] = _mapped_cls
+                                _n_changed += 1
+                            else:
+                                _n_confirmed += 1
+
+                            _row_copy = dict(_rec)
+                            _row_copy["label"] = _mapped_cls
+                            _rows_for_bank.append(_row_copy)
+
+                        _n_saved_bank = 0
+                        if _rows_for_bank:
+                            _bank_sub_df = _attach_missing_shape_features(
+                                pd.DataFrame(_rows_for_bank),
+                                active_manual_polygons,
+                                float(pixel_to_um_ratio),
+                            )
+                            _, _n_saved_bank = upsert_training_samples(
+                                _bank_path, image_name, _bank_sub_df, label_col="label"
+                            )
+
+                        if _n_changed > 0:
+                            for _ek in [
+                                _k for _k in list(st.session_state.keys())
+                                if str(_k).startswith("particle_data_editor")
+                            ]:
+                                del st.session_state[_ek]
+
+                        _msg_parts = [
+                            f"corrected: {_n_changed}",
+                            f"confirmed: {_n_confirmed}",
+                        ]
+                        if _n_skipped > 0:
+                            _msg_parts.append(f"skipped: {_n_skipped}")
+                        st.session_state["_ss_ml_hub_flash"] = (
+                            f"✅ Verified & added {_n_saved_bank} particle(s) to `{_bank_path.name}` "
+                            f"({', '.join(_msg_parts)})."
+                        )
+                        st.rerun()
+
+                # Action Bar right below the Verification Grid
+                _act1, _act2, _act3, _act4, _act5 = st.columns([1.2, 1.1, 1.25, 1.0, 0.9])
+                with _act1:
+                    if st.button(
+                        "🔵 Auto-Add 25 Clean Spheres from This Image",
+                        use_container_width=True,
+                        key="ss_studio_add_spheres",
+                    ):
+                        _sph_sub = sample_clean_spheres_for_bank(classified_df, n_samples=25)
+                        if _sph_sub.empty:
+                            st.warning("No high-confidence clean spheres found in this image.")
+                        else:
+                            _updated_b, _n_up = upsert_training_samples(
+                                _bank_path, image_name, _sph_sub, label_col="label"
+                            )
+                            st.session_state["_ss_ml_hub_flash"] = (
+                                f"Added {_n_up} clean spheres from `{image_name}` to `{_bank_path.name}` "
+                                f"(bank total: {len(_updated_b):,})."
+                            )
+                            st.rerun()
+
+                with _act2:
+                    if st.button(
+                        "➕ Also Save Manual Canvas Edits",
+                        use_container_width=True,
+                        key="ss_studio_save_canvas",
+                    ):
+                        _n_up, _tot_b = _save_manual_canvas_edits_to_bank(
+                            classified_df,
+                            manual_items_key,
+                            active_manual_polygons,
+                            float(pixel_to_um_ratio),
+                            _bank_path,
+                            image_name,
+                        )
+                        if _n_up == 0:
+                            st.info("No manual canvas reclassifications or drawn objects on this image yet.")
+                        else:
+                            st.session_state["_ss_ml_hub_flash"] = (
+                                f"Saved {_n_up} manual edit(s) from `{image_name}` to `{_bank_path.name}` "
+                                f"(bank total: {_tot_b:,})."
+                            )
+                            st.rerun()
+
+                with _act3:
+                    if st.button(
+                        "🧠 Train / Retrain Lab Shape Model",
+                        type="primary",
+                        use_container_width=True,
+                        key="ss_studio_train_btn",
+                        disabled=(not SHAPE_ML_AVAILABLE or _bank_df.empty),
+                    ):
+                        try:
+                            _trained_bundle = train_shape_classifier(
+                                _bank_df,
+                                model_name=_safe_series_name,
+                                save_dir=DEFAULT_SELF_SHAPING_MODELS_DIR,
+                            )
+                            st.session_state["_ss_last_train_report"] = {
+                                "model_name": _trained_bundle["model_name"],
+                                "model_path": _trained_bundle["model_path"],
+                                "n_samples": _trained_bundle["n_samples"],
+                                "n_images": _trained_bundle["n_images"],
+                                "cv_metrics": _trained_bundle["cv_metrics"],
+                            }
+                            st.rerun()
+                        except Exception as _train_err:
+                            st.error(f"Could not train model yet: {_train_err}")
+
+                with _act4:
+                    _dl_sheet_rgb = render_shape_qc_contact_sheet(
+                        raw_img=base_display_img,
+                        mask=padded_masks,
+                        df=_qc_work,
+                        target_class=qc_target_opt,
+                        max_items=24,
+                        cols=6,
+                        manual_polygons=active_manual_polygons,
+                        overlay_mode=_studio_overlay_mode,
+                    )
+                    if _dl_sheet_rgb is not None:
+                        _buf_cs_dl = io.BytesIO()
+                        Image.fromarray(_dl_sheet_rgb).save(_buf_cs_dl, format="PNG", compress_level=1)
+                        st.download_button(
+                            "📥 Download Contact Sheet (PNG)",
+                            data=_buf_cs_dl.getvalue(),
+                            file_name=f"phasepix_qc_contact_sheet_{clean_stem}.png",
+                            mime="image/png",
+                            use_container_width=True,
+                            key="ss_studio_dl_cs",
+                        )
+                    else:
+                        st.button(
+                            "📥 Download Contact Sheet (PNG)",
+                            disabled=True,
+                            use_container_width=True,
+                            key="ss_studio_dl_cs_disabled",
+                        )
+
+                with _act5:
+                    with st.popover("🗑️ Manage / Clear Bank", use_container_width=True):
+                        st.caption(f"Bank file: `{_bank_path.name}`")
+                        if st.button(
+                            f"Remove `{image_name}` Samples Only",
+                            use_container_width=True,
+                            key="ss_studio_rm_img",
+                            disabled=_bank_df.empty,
+                        ):
+                            remove_image_from_bank(_bank_path, image_name)
+                            st.session_state["_ss_ml_hub_flash"] = (
+                                f"Removed all samples from `{image_name}` in `{_bank_path.name}`."
+                            )
+                            st.rerun()
+                        _confirm_wipe_studio = st.checkbox(
+                            "Confirm reset entire training bank",
+                            value=False,
+                            key="ss_studio_confirm_wipe",
+                        )
+                        if st.button(
+                            "Reset Entire Training Bank",
+                            type="secondary",
+                            use_container_width=True,
+                            disabled=not _confirm_wipe_studio,
+                            key="ss_studio_clear_bank",
+                        ):
+                            clear_training_bank(_bank_path)
+                            st.session_state.pop("_ss_last_train_report", None)
+                            st.session_state["_ss_ml_hub_flash"] = (
+                                f"Cleared training bank `{_bank_path.name}`."
+                            )
+                            st.rerun()
+
+                _last_rep = st.session_state.get("_ss_last_train_report")
+                if (
+                    SHAPE_ML_AVAILABLE
+                    and (
+                        not isinstance(_last_rep, dict)
+                        or str(_last_rep.get("model_name", "")) != _safe_series_name
+                    )
+                ):
+                    _disk_model_path = get_model_path(
+                        _safe_series_name, DEFAULT_SELF_SHAPING_MODELS_DIR
+                    )
+                    if _disk_model_path.exists():
+                        try:
+                            _disk_bundle = get_cached_shape_ml_bundle(
+                                str(_disk_model_path),
+                                float(_disk_model_path.stat().st_mtime),
+                            )
+                            if isinstance(_disk_bundle, dict) and _disk_bundle.get("cv_metrics"):
+                                _last_rep = {
+                                    "model_name": str(_disk_bundle.get("model_name", _safe_series_name)),
+                                    "model_path": str(_disk_model_path),
+                                    "n_samples": int(_disk_bundle.get("n_samples", 0)),
+                                    "n_images": int(_disk_bundle.get("n_images", 0)),
+                                    "cv_metrics": _disk_bundle["cv_metrics"],
+                                }
+                                st.session_state["_ss_last_train_report"] = _last_rep
+                        except Exception:
+                            pass
+
+                if isinstance(_last_rep, dict) and _last_rep.get("cv_metrics"):
+                    _cv = _last_rep["cv_metrics"]
+                    _rep_c1, _rep_c2, _rep_c3 = st.columns(3)
+                    _rep_c1.metric("CV Macro-F1", f"{_cv['macro_f1']:.3f}")
+                    _rep_c2.metric("Balanced Accuracy", f"{_cv['balanced_accuracy']:.3f}")
+                    _rep_c3.metric("Samples / Images", f"{_last_rep['n_samples']} / {_last_rep['n_images']}")
+                    st.info(f"**Readiness Verdict:** {_cv['readiness']}")
+
+                    _pf1_col, _cm_col = st.columns([0.8, 1.4])
+                    with _pf1_col:
+                        st.markdown("**Per-Class F1 (Stratified k-Fold CV):**")
+                        _pf1_df = pd.DataFrame(
+                            [{"Class": k, "F1": v} for k, v in (_cv.get("per_class_f1") or {}).items()]
+                        )
+                        st.dataframe(_pf1_df, use_container_width=True, hide_index=True)
+                    with _cm_col:
+                        st.markdown("**Out-of-Fold Confusion Matrix (rows=true, cols=pred):**")
+                        if isinstance(_cv.get("confusion_matrix"), pd.DataFrame):
+                            st.dataframe(_cv["confusion_matrix"], use_container_width=True)
+
+                    _audit_df = _cv.get("audit_df")
+                    if isinstance(_audit_df, pd.DataFrame):
+                        _show_audit_panel = st.toggle(
+                            f"🔍 Audit Conflicting Bank Labels ({len(_audit_df)} conflicts out of {_last_rep['n_samples']})",
+                            value=bool(len(_audit_df) > 0),
+                            key="ss_studio_show_audit_toggle",
+                        )
+                        if _show_audit_panel:
+                            with st.container(border=True):
+                                if _audit_df.empty:
+                                    st.success("Zero out-of-fold disagreements across the Training Bank!")
+                                else:
+                                    _audit_disp = _audit_df.head(20).rename(
+                                        columns={
+                                            "image_name": "Image",
+                                            "particle_id": "#ID",
+                                            "label": "Your Label",
+                                            "oof_pred": "Model Predicts",
+                                            "oof_pred_prob": "Model Conf %",
+                                            "tri_fill_hull": "T_hull",
+                                            "hull_circularity": "hCirc",
+                                            "rot_aspect_ratio": "AR",
+                                            "opt_rim_contrast": "Rim Contrast",
+                                        }
+                                    )
+                                    _aud_show_cols = [
+                                        c for c in (
+                                            "Image",
+                                            "#ID",
+                                            "Your Label",
+                                            "Model Predicts",
+                                            "Model Conf %",
+                                            "T_hull",
+                                            "hCirc",
+                                            "AR",
+                                            "Rim Contrast",
+                                        )
+                                        if c in _audit_disp.columns
+                                    ]
+                                    st.dataframe(
+                                        _audit_disp[_aud_show_cols],
+                                        use_container_width=True,
+                                        hide_index=True,
+                                    )
+
+                                    _audit_curr = _audit_df[
+                                        _audit_df["image_name"].astype(str) == str(image_name)
+                                    ].head(12)
+                                    if _audit_curr.empty:
+                                        _other_imgs = sorted(
+                                            {str(x) for x in _audit_df["image_name"].tolist()}
+                                        )
+                                        st.caption(
+                                            "No conflicts on the currently open image. Switch with "
+                                            "**⬅️ Prev Image / Next Image ➡️** to review: "
+                                            + ", ".join(f"`{fn}`" for fn in _other_imgs[:6])
+                                        )
+                                    else:
+                                        _AUDIT_DISPLAY_TO_ACTION = {
+                                            "✅ Keep Current Label": "__keep__",
+                                            "🔵 sphere": "sphere",
+                                            "🟢 triangle": "triangle",
+                                            "🔴 rod": "rod",
+                                            "🟠 quadrilateral": "quadrilateral",
+                                            "🟣 polygon": "polygon",
+                                            "🟤 Unclassified": "Unclassified",
+                                            "🗑️ Remove from Bank (Bad Mask)": "__delete__",
+                                        }
+                                        _AUDIT_OPTS = list(_AUDIT_DISPLAY_TO_ACTION.keys())
+                                        _aud_m2d_int = None
+                                        _aud_slices = None
+                                        if isinstance(padded_masks, np.ndarray) and padded_masks.size > 0:
+                                            _am = padded_masks.squeeze() if padded_masks.ndim == 3 else padded_masks
+                                            _aud_m2d_int = (
+                                                _am if np.issubdtype(_am.dtype, np.integer) else _am.astype(np.int32)
+                                            )
+                                            if int(_aud_m2d_int.max()) > 0:
+                                                _aud_slices = find_objects(_aud_m2d_int)
+
+                                        st.markdown(
+                                            f"**Review conflicts on `{image_name}` ({len(_audit_curr)} shown, Outline Only):**"
+                                        )
+                                        with st.form(key="ss_audit_fix_form"):
+                                            _aud_choices: dict[int, Tuple[str, str]] = {}
+                                            _aud_recs = _audit_curr.to_dict(orient="records")
+                                            for _ar_start in range(0, len(_aud_recs), 4):
+                                                _aud_cols = st.columns(4)
+                                                for _ac_i, _arec in enumerate(_aud_recs[_ar_start : _ar_start + 4]):
+                                                    _apid = int(_arec["particle_id"])
+                                                    _acur_lbl = str(_arec["label"])
+                                                    _apred_lbl = str(_arec["oof_pred"])
+                                                    _aprob = float(_arec.get("oof_pred_prob", 0.0) or 0.0)
+                                                    _athumb = render_single_particle_crop(
+                                                        raw_img=base_display_img,
+                                                        mask=_aud_m2d_int,
+                                                        pid=_apid,
+                                                        phase_class=_acur_lbl,
+                                                        crop_size=140,
+                                                        pad_ratio=0.45,
+                                                        slices=_aud_slices,
+                                                        manual_polygons=active_manual_polygons,
+                                                        overlay_mode="outline_only",
+                                                    )
+                                                    with _aud_cols[_ac_i]:
+                                                        st.image(_athumb, **_FULL_WIDTH_IMAGE_KWARGS)
+                                                        st.caption(
+                                                            f"**#{_apid}** · Your: `{_acur_lbl}` → "
+                                                            f"Model: `{_apred_lbl}` ({_aprob:.0f}%)"
+                                                        )
+                                                        _achosen = st.selectbox(
+                                                            f"Audit #{_apid}",
+                                                            options=_AUDIT_OPTS,
+                                                            index=0,
+                                                            key=f"ss_audit_sel_{clean_stem}_{_apid}_{_acur_lbl}",
+                                                            label_visibility="collapsed",
+                                                        )
+                                                        _aud_choices[_apid] = (_acur_lbl, str(_achosen))
+
+                                            _submit_audit = st.form_submit_button(
+                                                "🔧 Apply Audit Fixes to Training Bank",
+                                                type="primary",
+                                                use_container_width=True,
+                                            )
+
+                                        if _submit_audit:
+                                            _to_delete: list[Tuple[str, int]] = []
+                                            _to_relabel: dict[Tuple[str, int], str] = {}
+                                            _resolved_pids: set[int] = set()
+                                            if "manual_phase_overrides" not in st.session_state:
+                                                st.session_state["manual_phase_overrides"] = {}
+                                            for _apid, (_old_l, _act_disp) in _aud_choices.items():
+                                                _act_val = _AUDIT_DISPLAY_TO_ACTION.get(_act_disp, "__keep__")
+                                                if _act_val == "__keep__":
+                                                    continue
+                                                if _act_val == "__delete__":
+                                                    _to_delete.append((str(image_name), int(_apid)))
+                                                    _resolved_pids.add(int(_apid))
+                                                elif _act_val != _old_l:
+                                                    _to_relabel[(str(image_name), int(_apid))] = _act_val
+                                                    st.session_state["manual_phase_overrides"][int(_apid)] = _act_val
+                                                    _resolved_pids.add(int(_apid))
+                                            if _to_delete:
+                                                delete_bank_samples(_bank_path, _to_delete)
+                                            _n_rel = 0
+                                            if _to_relabel:
+                                                _, _n_rel = relabel_bank_samples(_bank_path, _to_relabel)
+                                            if _resolved_pids:
+                                                _rem_aud = _audit_df[
+                                                    ~(
+                                                        (_audit_df["image_name"].astype(str) == str(image_name))
+                                                        & (_audit_df["particle_id"].isin(_resolved_pids))
+                                                    )
+                                                ].reset_index(drop=True)
+                                                st.session_state["_ss_last_train_report"]["cv_metrics"]["audit_df"] = _rem_aud
+                                            st.session_state["_ss_ml_hub_flash"] = (
+                                                f"🔧 Applied audit fixes (relabelled: {_n_rel}, removed: {len(_to_delete)}) — "
+                                                "click **🧠 Train / Retrain Lab Shape Model** to update Macro-F1."
+                                            )
+                                            st.rerun()
+
+                    else:
+                        st.caption(
+                            "🔍 **Audit Conflicting Bank Labels:** Click **🧠 Train / Retrain Lab Shape Model** "
+                            "above to run Stratified k-Fold CV and review out-of-fold disagreements here."
+                        )
+
+                    if st.button(
+                        f"✅ Activate This Trained Model ({_last_rep['model_name']})",
+                        type="primary",
+                        use_container_width=True,
+                        key="ss_studio_activate_btn",
+                    ):
+                        st.session_state["_pending_activate_ss_ml_model"] = True
+                        st.session_state["_pending_ss_ml_model_path"] = _last_rep["model_path"]
+                        st.rerun()
+                else:
+                    st.caption(
+                        "🔍 **Audit Conflicting Bank Labels:** Click **🧠 Train / Retrain Lab Shape Model** "
+                        "above to run Stratified k-Fold CV and review out-of-fold disagreements here."
                     )
 
         # Full-width Size Distribution section beneath image + table
@@ -11871,6 +13631,97 @@ else:
                     f"phasepix_silica_distribution_{clean_stem}.png",
                     "Silica",
                 )
+            elif is_self_shaping_mode:
+                st.markdown("#### 🔷 Geometric Shape Composition & Per-Class Summary")
+                fig_shape_dash, _ = plot_shape_composition(shape_summary_df, dpi=130)
+                st.pyplot(fig_shape_dash, use_container_width=True)
+                buf_shape_dash = io.BytesIO()
+                fig_shape_dash.savefig(buf_shape_dash, format="png", dpi=300, bbox_inches="tight")
+                plt.close(fig_shape_dash)
+
+                col_ss_png, col_ss_csv = st.columns(2)
+                with col_ss_png:
+                    st.download_button(
+                        label="📥 Download Shape Composition Plot (PNG)",
+                        data=buf_shape_dash.getvalue(),
+                        file_name=f"phasepix_shape_composition_{clean_stem}.png",
+                        mime="image/png",
+                        use_container_width=True,
+                        key=f"dl_shape_comp_png_dash_{clean_stem}",
+                    )
+                with col_ss_csv:
+                    st.download_button(
+                        label="📥 Download Shape Summary Table (CSV)",
+                        data=shape_summary_df.to_csv(index=False).encode("utf-8"),
+                        file_name=f"phasepix_shape_summary_{clean_stem}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key=f"dl_shape_sum_csv_dash_{clean_stem}",
+                    )
+                st.dataframe(
+                    _format_shape_summary_for_ui(shape_summary_df),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                st.caption(
+                    "*Note: Moment diameters D[3,2] and D[4,3] assume spherical 3D geometry "
+                    "and are therefore reported strictly for Spheres; anisotropic shapes "
+                    "are characterized by projected area, equivalent 2D diameter d_eq, "
+                    "major/minor axes (L, W), and aspect ratio.*"
+                )
+
+                _ss_psd_choice = st.selectbox(
+                    "Equivalent Diameter PSD Subset",
+                    options=["All Classified Shapes", *SELF_SHAPING_CLASSES],
+                    index=0,
+                    key=f"ss_psd_subset_{clean_stem}",
+                )
+                if _ss_psd_choice == "All Classified Shapes":
+                    _ss_psd_df = classified_df.copy()
+                    if not _ss_psd_df.empty and "phase_class" in _ss_psd_df.columns:
+                        _in_ss = _ss_psd_df["phase_class"].astype(str).str.lower().isin(SELF_SHAPING_CLASSES)
+                        _ss_psd_df.loc[_in_ss, "phase_class"] = "fat_particles"
+                    fig_ss_psd, _ = plot_single_phase_distribution(
+                        _ss_psd_df,
+                        phase_class="fat_particles",
+                        title="Equivalent Diameter Distribution (All Classified Shapes)",
+                        color="#37AFFF",
+                        bin_width=float(fat_bin_width),
+                    )
+                    st.pyplot(fig_ss_psd, use_container_width=True)
+                    _ss_binned = compute_phase_histogram_table(
+                        _ss_psd_df, phase_class="fat_particles", bin_width=float(fat_bin_width)
+                    )
+                    _buf_ss_psd = io.BytesIO()
+                    fig_ss_psd.savefig(_buf_ss_psd, format="png", dpi=300, bbox_inches="tight")
+                    plt.close(fig_ss_psd)
+                    c_p1, c_p2 = st.columns(2)
+                    with c_p1:
+                        st.download_button(
+                            "📥 Download All-Shapes PSD Plot (PNG)",
+                            data=_buf_ss_psd.getvalue(),
+                            file_name=f"phasepix_all_shapes_psd_{clean_stem}.png",
+                            mime="image/png",
+                            use_container_width=True,
+                            key=f"dl_ss_psd_png_{clean_stem}",
+                        )
+                    with c_p2:
+                        st.download_button(
+                            "📥 Download All-Shapes PSD Data (CSV)",
+                            data=_ss_binned.to_csv(index=False).encode("utf-8"),
+                            file_name=f"phasepix_all_shapes_psd_{clean_stem}.csv",
+                            mime="text/csv",
+                            use_container_width=True,
+                            disabled=_ss_binned.empty,
+                            key=f"dl_ss_psd_csv_{clean_stem}",
+                        )
+                else:
+                    _render_phase_distribution(
+                        _ss_psd_choice,
+                        f"{_ss_psd_choice.title()} Equivalent Diameter Distribution",
+                        f"phasepix_{_ss_psd_choice}_distribution_{clean_stem}.png",
+                        _ss_psd_choice.title(),
+                    )
             else:
                 _render_phase_distribution(
                     "fat_particles",
@@ -11951,17 +13802,66 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                 index=0,
                 horizontal=True,
                 key=MANUAL_MODE_WIDGET_KEY,
+                format_func=(
+                    lambda m: (
+                        "🪄 1-Click Enclosed Shape"
+                        if (is_self_shaping_mode and m == MANUAL_MODE_ONE_CLICK)
+                        else m
+                    )
+                ),
                 help=(
                     "📦 AI Smart Box (SAM): Draw a rectangle around a bubble/particle — SAM AI "
-                    "(with a Scale-Normalized Cellpose fallback) fits the true SEM boundary.\n"
+                    "(or vertex-preserving brightfield extractor in Self-Shaping mode) fits the true boundary.\n"
                     "🎨 Click to Reclassify (Group Click): Every segmented particle is painted on the "
                     "canvas; pick a target phase and click particles one by one to reassign them in bulk.\n"
-                    "📐 Exact Smooth Curve (Points): Click points around the object — a periodic spline "
-                    "passes exactly through your clicks (no AI shift, no Fourier distortion).\n"
-                    "🪄 1-Click Dark Pore: Click in the dark core of a pore — PhasePix auto-detects the "
-                    "crater boundary."
+                    "📐 Exact Smooth Curve (Points): Click points around the object — connects corners "
+                    "with straight polygon segments or a periodic spline (0.0 px shift).\n"
+                    "🪄 1-Click Dark Pore / Enclosed Shape: Click inside the object — PhasePix auto-detects "
+                    "the boundary."
                 ),
             )
+
+            straight_polygon_edges = False
+            if is_self_shaping_mode:
+                if "ss_outline_only_spheres" not in st.session_state:
+                    st.session_state["ss_outline_only_spheres"] = False
+                if "ss_outline_only_spheres_canvas" not in st.session_state:
+                    st.session_state["ss_outline_only_spheres_canvas"] = bool(
+                        st.session_state["ss_outline_only_spheres"]
+                    )
+                if assist_mode.startswith("📐 Exact Smooth"):
+                    _tb_c1, _tb_c2 = st.columns(2)
+                    with _tb_c1:
+                        straight_polygon_edges = st.checkbox(
+                            "📐 Straight Polygon Edges (ideal for triangles/quads)",
+                            value=True,
+                            key="self_shaping_straight_edges_chk",
+                            help=(
+                                "Connects clicked corners with straight polygon segments instead of "
+                                "a rounded periodic B-spline so triangles and quadrilaterals keep sharp vertices."
+                            ),
+                        )
+                    with _tb_c2:
+                        _canvas_outline_spheres = st.checkbox(
+                            "🔍 Highlight Non-Spherical Shapes (Outline-Only Spheres)",
+                            key="ss_outline_only_spheres_canvas",
+                            on_change=_sync_ss_outline_from_canvas,
+                            help=(
+                                "Keeps Spheres as crisp thin blue outlines only so non-spherical "
+                                "shapes and Unclassified artifacts stand out immediately."
+                            ),
+                        )
+                else:
+                    _canvas_outline_spheres = st.checkbox(
+                        "🔍 Highlight Non-Spherical Shapes (Outline-Only Spheres)",
+                        key="ss_outline_only_spheres_canvas",
+                        on_change=_sync_ss_outline_from_canvas,
+                        help=(
+                            "Keeps Spheres as crisp thin blue outlines only so non-spherical "
+                            "shapes and Unclassified artifacts stand out immediately."
+                        ),
+                    )
+                st.session_state["ss_outline_only_spheres"] = bool(_canvas_outline_spheres)
 
             # Row 1b: SAM backbone selector (Smart Box only). Heavier backbones trade
             # loading time / unified memory for maximum boundary precision.
@@ -11996,6 +13896,12 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                             "Unclassified",
                             "🗑️ Delete (Exclude)",
                         ]
+                    elif is_self_shaping_mode:
+                        click_phase_options = [
+                            *SELF_SHAPING_CLASSES,
+                            "Unclassified",
+                            "🗑️ Delete (Exclude)",
+                        ]
                     elif is_emulsion_ui:
                         click_phase_options = ["fat_particles", "Unclassified", "🗑️ Delete (Exclude)"]
                     else:
@@ -12025,7 +13931,11 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                     default_manual_phase = (
                         CLSM_PHASE_KEY
                         if is_clsm_mode
-                        else ("fat_particles" if is_emulsion_ui else "air_bubbles")
+                        else (
+                            "sphere"
+                            if is_self_shaping_mode
+                            else ("fat_particles" if is_emulsion_ui else "air_bubbles")
+                        )
                     )
                 elif is_clsm_mode:
                     default_manual_phase = st.radio(
@@ -12037,6 +13947,21 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                             "Confocal Fluorescence: manually added objects are silica "
                             "microspheres, or classified automatically by the Min/Max "
                             "Microsphere size range."
+                        ),
+                    )
+                elif is_self_shaping_mode:
+                    default_manual_phase = st.radio(
+                        "Assign New Manual Objects As",
+                        options=[
+                            "Auto (5-Class Geometry)",
+                            *SELF_SHAPING_CLASSES,
+                            "Unclassified",
+                        ],
+                        index=0,
+                        horizontal=True,
+                        help=(
+                            "Self-Shaping Emulsion: Auto (5-Class Geometry) runs the "
+                            "geometric shape classifier on the drawn contour automatically."
                         ),
                     )
                 elif is_emulsion_ui:
@@ -12078,11 +14003,15 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                 elif assist_mode.startswith("🪄 1-Click"):
                     if is_clsm_mode:
                         btn_add_label = "➕ Add Silica"
+                    elif is_self_shaping_mode:
+                        btn_add_label = "➕ Add Shape"
                     else:
                         btn_add_label = "➕ Add Droplet" if is_emulsion_ui else "➕ Add Bubble"
                 else:
                     if is_clsm_mode:
                         btn_add_label = "➕ Add Manual Silica"
+                    elif is_self_shaping_mode:
+                        btn_add_label = "➕ Add Manual Shape"
                     else:
                         btn_add_label = "➕ Add Manual Droplet" if is_emulsion_ui else "➕ Add Manual Bubble"
 
@@ -12101,15 +14030,74 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                     clear_canvas_btn = st.button("🔄 Clear Unsaved Drawing", type="secondary", use_container_width=True)
 
             # Row 3: Canvas Phase Visibility — 🎨 Group Click Mode only.
-            # Lets the user declutter the canvas (e.g. isolate the green Unclassified
-            # detections that still need a phase) without touching the other modes.
             canvas_show_unclassified = bool(show_unclassified)
             canvas_show_fat = bool(show_fat)
             canvas_show_adsorbed = bool(show_adsorbed)
             canvas_show_air = bool(show_air)
             canvas_show_corona = bool(show_corona)
+            canvas_ss_visibility = dict(self_shaping_visibility) if isinstance(self_shaping_visibility, dict) else {
+                "sphere": True,
+                "triangle": True,
+                "rod": True,
+                "quadrilateral": True,
+                "polygon": True,
+            }
             isolate_unclassified_only = False
-            if assist_mode.startswith("🎨"):
+            if assist_mode.startswith("🎨") and is_self_shaping_mode:
+                ss_c1, ss_c2, ss_c3, ss_c4, ss_c5, ss_c6 = st.columns(6)
+                with ss_c1:
+                    canvas_ss_vis_sphere = st.checkbox(
+                        "🔵 Show Spheres",
+                        value=True,
+                        key="canvas_ss_show_sphere",
+                    )
+                with ss_c2:
+                    canvas_ss_vis_tri = st.checkbox(
+                        "🟢 Show Triangles",
+                        value=True,
+                        key="canvas_ss_show_triangle",
+                    )
+                with ss_c3:
+                    canvas_ss_vis_rod = st.checkbox(
+                        "🔴 Show Rods",
+                        value=True,
+                        key="canvas_ss_show_rod",
+                    )
+                with ss_c4:
+                    canvas_ss_vis_quad = st.checkbox(
+                        "🟠 Show Quadrilaterals",
+                        value=True,
+                        key="canvas_ss_show_quadrilateral",
+                    )
+                with ss_c5:
+                    canvas_ss_vis_poly = st.checkbox(
+                        "🟣 Show Polygons",
+                        value=True,
+                        key="canvas_ss_show_polygon",
+                    )
+                with ss_c6:
+                    canvas_show_unclassified = st.checkbox(
+                        "🟤 Show Unclassified",
+                        value=True,
+                        key="canvas_ss_show_unclassified",
+                    )
+                canvas_ss_visibility = {
+                    "sphere": bool(canvas_ss_vis_sphere),
+                    "triangle": bool(canvas_ss_vis_tri),
+                    "rod": bool(canvas_ss_vis_rod),
+                    "quadrilateral": bool(canvas_ss_vis_quad),
+                    "polygon": bool(canvas_ss_vis_poly),
+                }
+                isolate_unclassified_only = st.checkbox(
+                    "🎯 Isolate Unclassified Only (Hide Classified Shapes on Canvas)",
+                    value=False,
+                    key="canvas_isolate_unclassified",
+                    help=(
+                        "Hides all 5 classified geometric classes so only the brown "
+                        "Unclassified droplets/fragments remain on the clean raw micrograph."
+                    ),
+                )
+            elif assist_mode.startswith("🎨"):
                 vis_col1, vis_col2, vis_col3, vis_col4, vis_col5 = st.columns(5)
                 with vis_col1:
                     canvas_show_unclassified = st.checkbox(
@@ -12186,9 +14174,14 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
         # Pre-render existing saved manual objects and automated air bubbles onto canvas background
         canvas_bg_np = np.array(base_canvas_img)
 
+        manual_id_set = {
+            int(it["id"])
+            for it in (saved_items or [])
+            if isinstance(it, dict) and it.get("id") is not None
+        }
+
         # Phase visibility map for the canvas (🎨 Group Click Mode only). Outside that
-        # mode every phase is painted exactly as before, so the other Selection Methods
-        # keep their clean look.
+        # mode every phase is painted cleanly so other Selection Methods stay readable.
         _canvas_phase_visible = _canvas_phase_visibility(
             reclassify_mode=assist_mode.startswith("🎨"),
             show_unclassified=bool(canvas_show_unclassified),
@@ -12197,42 +14190,65 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
             show_air=bool(canvas_show_air),
             show_corona=bool(canvas_show_corona),
             isolate_unclassified=bool(isolate_unclassified_only),
+            self_shaping_visibility=(
+                canvas_ss_visibility if is_self_shaping_mode else self_shaping_visibility
+            ),
         )
 
-        # 1. Thin teal outline around already detected automated air bubbles
-        auto_air_binary = np.zeros(analysis_img.shape[:2], dtype=np.uint8)
-        if filtered_air_masks is not None and isinstance(filtered_air_masks, np.ndarray) and filtered_air_masks.size > 0:
-            auto_air_binary = (filtered_air_masks > 0).astype(np.uint8)
-        elif not classified_df.empty and filtered_masks is not None and isinstance(filtered_masks, np.ndarray):
-            air_ids = classified_df[
-                (classified_df["phase_class"] == "air_bubbles") & (classified_df["id"] < 10000)
-            ]["id"].tolist()
-            if air_ids:
-                # Fast LUT gather instead of an np.isin() sort over the whole mask
-                auto_air_binary = (
-                    _lut_label_filter(filtered_masks, air_ids, keep=True) > 0
-                ).astype(np.uint8)
+        # 1. Automated phase overlay on canvas
+        if is_self_shaping_mode:
+            # Vectorized O(H*W) NumPy LUT rendering (~15 ms for 12,000+ objects)
+            if isinstance(filtered_masks, np.ndarray) and filtered_masks.size and not classified_df.empty:
+                _in_reclassify = assist_mode.startswith("🎨")
+                _ss_outline_flag = bool(st.session_state.get("ss_outline_only_spheres", False))
+                canvas_bg_np = render_self_shaping_lut_overlay(
+                    base_rgb=canvas_bg_np,
+                    mask_2d=filtered_masks,
+                    df=classified_df,
+                    visibility=(canvas_ss_visibility if _in_reclassify else None),
+                    show_unclassified=(bool(canvas_show_unclassified) if _in_reclassify else True),
+                    isolate_unclassified=(bool(isolate_unclassified_only) if _in_reclassify else False),
+                    shape_opacity=(0.34 if (_in_reclassify or _ss_outline_flag) else 0.0),
+                    unclassified_opacity=(0.55 if (_in_reclassify or _ss_outline_flag) else 0.0),
+                    draw_edges=True,
+                    exclude_ids=manual_id_set,
+                    outline_only_spheres=_ss_outline_flag,
+                )
+        else:
+            # Thin teal outline around already detected automated air bubbles
+            auto_air_binary = np.zeros(analysis_img.shape[:2], dtype=np.uint8)
+            if filtered_air_masks is not None and isinstance(filtered_air_masks, np.ndarray) and filtered_air_masks.size > 0:
+                auto_air_binary = (filtered_air_masks > 0).astype(np.uint8)
+            elif not classified_df.empty and filtered_masks is not None and isinstance(filtered_masks, np.ndarray):
+                air_ids = classified_df[
+                    (classified_df["phase_class"] == "air_bubbles") & (~classified_df["id"].isin(manual_id_set))
+                ]["id"].tolist()
+                if air_ids:
+                    # Fast LUT gather instead of an np.isin() sort over the whole mask
+                    auto_air_binary = (
+                        _lut_label_filter(filtered_masks, air_ids, keep=True) > 0
+                    ).astype(np.uint8)
 
-        if np.any(auto_air_binary > 0) and _canvas_phase_visible["air_bubbles"]:
-            auto_cnts, _ = cv2.findContours(auto_air_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-            for acnt in auto_cnts:
-                if len(acnt) >= 8:
-                    try:
-                        from analyzer import _smooth_contour_fourier
-                        smoothed_acnt = _smooth_contour_fourier(acnt.reshape(-1, 2).astype(np.float32), n_harmonics=8, num_points=160)
-                        pts_scaled = (smoothed_acnt * canvas_scale_ratio).round().astype(np.int32)
-                        cv2.polylines(canvas_bg_np, [pts_scaled], isClosed=True, color=(0, 230, 180), thickness=1, lineType=cv2.LINE_AA)
-                    except Exception:
+            if np.any(auto_air_binary > 0) and _canvas_phase_visible["air_bubbles"]:
+                auto_cnts, _ = cv2.findContours(auto_air_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                for acnt in auto_cnts:
+                    if len(acnt) >= 8:
+                        try:
+                            from analyzer import _smooth_contour_fourier
+                            smoothed_acnt = _smooth_contour_fourier(acnt.reshape(-1, 2).astype(np.float32), n_harmonics=8, num_points=160)
+                            pts_scaled = (smoothed_acnt * canvas_scale_ratio).round().astype(np.int32)
+                            cv2.polylines(canvas_bg_np, [pts_scaled], isClosed=True, color=(0, 230, 180), thickness=1, lineType=cv2.LINE_AA)
+                        except Exception:
+                            pts_scaled = (acnt.reshape(-1, 2).astype(np.float32) * canvas_scale_ratio).round().astype(np.int32)
+                            cv2.polylines(canvas_bg_np, [pts_scaled], isClosed=True, color=(0, 230, 180), thickness=1, lineType=cv2.LINE_AA)
+                    elif len(acnt) >= 3:
                         pts_scaled = (acnt.reshape(-1, 2).astype(np.float32) * canvas_scale_ratio).round().astype(np.int32)
                         cv2.polylines(canvas_bg_np, [pts_scaled], isClosed=True, color=(0, 230, 180), thickness=1, lineType=cv2.LINE_AA)
-                elif len(acnt) >= 3:
-                    pts_scaled = (acnt.reshape(-1, 2).astype(np.float32) * canvas_scale_ratio).round().astype(np.int32)
-                    cv2.polylines(canvas_bg_np, [pts_scaled], isClosed=True, color=(0, 230, 180), thickness=1, lineType=cv2.LINE_AA)
 
         # 2. Pre-render saved manual objects (color-coded by phase class with border and ID)
         manual_phase_lookup = {}
-        if not classified_df.empty and "phase_class" in classified_df.columns:
-            for _, r in classified_df[classified_df["id"] >= 10000].iterrows():
+        if not classified_df.empty and "phase_class" in classified_df.columns and manual_id_set:
+            for _, r in classified_df[classified_df["id"].isin(manual_id_set)].iterrows():
                 manual_phase_lookup[int(r["id"])] = str(r["phase_class"])
 
         if saved_items:
@@ -12249,14 +14265,21 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                     # Color coding: Sky blue for air_bubbles, Orange for fat_particles,
                     # Honey-gold for adsorbed_fat, lemon-yellow for corona_fat,
                     # Green for Unclassified
-                    if str(item_phase).lower() == "fat_particles":
+                    _phase_l = str(item_phase).lower()
+                    if _phase_l in SELF_SHAPING_RGB:
+                        obj_color = SELF_SHAPING_RGB[_phase_l]
+                    elif _phase_l == "fat_particles":
                         obj_color = (255, 165, 0)
-                    elif str(item_phase).lower() == "adsorbed_fat":
+                    elif _phase_l == "adsorbed_fat":
                         obj_color = (230, 175, 0)
-                    elif str(item_phase).lower() == "corona_fat":
+                    elif _phase_l == "corona_fat":
                         obj_color = CORONA_FAT_RGB
-                    elif str(item_phase).lower() == "unclassified":
-                        obj_color = (50, 205, 50)
+                    elif _phase_l == "unclassified":
+                        obj_color = (
+                            SELF_SHAPING_UNCLASSIFIED_RGB
+                            if is_self_shaping_mode
+                            else (50, 205, 50)
+                        )
                     else:
                         obj_color = (0, 191, 255)
 
@@ -12279,21 +14302,15 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                     cv2.putText(canvas_bg_np, lbl, (cx_canv - 12, cy_canv + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 2, lineType=cv2.LINE_AA)
                     cv2.putText(canvas_bg_np, lbl, (cx_canv - 12, cy_canv + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, lineType=cv2.LINE_AA)
 
-        # 3. 🎨 Group Click Mode: paint EVERY segmented particle on the canvas so the
-        #    user can see (and click) all of them — green Unclassified detections are
-        #    emphasised because they are the usual reclassification targets.
-        if assist_mode.startswith("🎨") and not classified_df.empty:
+        # 3. 🎨 Group Click Mode (SEM / CLSM / standard Light — Self-Shaping already rendered in Step 1)
+        if assist_mode.startswith("🎨") and not is_self_shaping_mode and not classified_df.empty:
             _phase_palette = {
                 "air_bubbles": (0, 191, 255),
                 "fat_particles": (255, 165, 0),
                 CLSM_PHASE_KEY: CLSM_PHASE_COLOR,
                 "adsorbed_fat": (230, 175, 0),
                 "corona_fat": CORONA_FAT_RGB,
-                # CLSM: bright lemon-yellow instead of lime green - the composite
-                # matrix is green, so a green highlight would be invisible.
-                "unclassified": (
-                    CLSM_UNCLASSIFIED_COLOR if is_clsm_mode else (50, 205, 50)
-                ),
+                "unclassified": CLSM_UNCLASSIFIED_COLOR if is_clsm_mode else (50, 205, 50),
             }
             _phase_norm = classified_df["phase_class"].astype(str).str.lower()
             for _phase_key, _color in _phase_palette.items():
@@ -12301,7 +14318,7 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                     # Phase hidden by the Canvas Phase Visibility toggles / isolation.
                     continue
                 _phase_ids = classified_df.loc[
-                    (_phase_norm == _phase_key) & (classified_df["id"] < 10000), "id"
+                    (_phase_norm == _phase_key) & (~classified_df["id"].isin(manual_id_set)), "id"
                 ].tolist()
                 if not _phase_ids:
                     continue
@@ -12326,84 +14343,92 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                     ) > 0
                     canvas_bg_np[_edges] = _color
 
-        # Clean RGB PIL image (kept as the media-URL fallback path).
+        # Clean RGB PIL image passed natively to `background_image` (#backgroundimage-canvas).
         canvas_bg = Image.fromarray(np.asarray(canvas_bg_np)).convert("RGB")
 
-        # ── Self-contained (inline) canvas background ─────────────────────────
-        # st_canvas normally publishes the bitmap to Streamlit's MediaFileManager
-        # ("/media/<hash>.png"). Those transient references can be evicted, or lose
-        # the asynchronous <img> load race after switching tabs — which renders a
-        # blank white box. The micrograph is therefore ALSO embedded as a
-        # `data:image/jpeg;base64,...` URI inside the component props (fabric
-        # `backgroundImage`): it is decoded from memory (no network round-trip) and
-        # can never expire.
-        _bg_digest = hashlib.md5(
-            np.ascontiguousarray(canvas_bg_np).tobytes()
-        ).hexdigest()
-        _bg_cache = st.session_state.get("_manual_canvas_bg_data_url")
-        if (
-            isinstance(_bg_cache, tuple)
-            and len(_bg_cache) == 2
-            and _bg_cache[0] == _bg_digest
-        ):
-            canvas_bg_data_url = _bg_cache[1]
-        else:
-            try:
-                canvas_bg_data_url, _, _ = encode_image_data_url(
-                    canvas_bg_np, max_width=0, quality=93
-                )
-            except OSError:
-                # JPEG encoding can reject pathological buffers; a native-resolution
-                # canvas is small, so PNG is a safe, lossless fallback.
-                _png_buffer = io.BytesIO()
-                Image.fromarray(np.asarray(canvas_bg_np)).convert("RGB").save(
-                    _png_buffer, format="PNG", compress_level=1
-                )
-                canvas_bg_data_url = (
-                    "data:image/png;base64,"
-                    + base64.b64encode(_png_buffer.getvalue()).decode("ascii")
-                )
-            st.session_state["_manual_canvas_bg_data_url"] = (
-                _bg_digest,
-                canvas_bg_data_url,
-            )
-
         # Informative captions and full-size tips
-        if is_emulsion_ui:
+        if is_self_shaping_mode:
+            st.caption(
+                "🔵 **sphere** | 🟢 **triangle** | 🔴 **rod** | 🟠 **quadrilateral** | 🟣 **polygon** | "
+                "🟤 **Unclassified** &nbsp;|&nbsp; 💡 **Pro-Tip:** Collapse the left sidebar (**<<** at top-left) "
+                "to view the micrograph in full native 100% resolution."
+            )
+            if assist_mode.startswith("🎨"):
+                st.caption(
+                    "💡 **Tip:** Every segmented droplet is highlighted using the Self-Shaping palette above "
+                    "(**🟤 brown = Unclassified**). Pick a target shape in the toolbar, click directly on droplets "
+                    "to queue them, and press **✅ Apply Phase to Clicked Particles** to commit (or **🗑️ Delete** to exclude)."
+                )
+            elif assist_mode.startswith("📦 AI Smart Box"):
+                st.caption(
+                    "💡 **Tip:** Drag a rectangle around a missed triangle, rod, quadrilateral, or sphere, pick "
+                    "the target shape (or **Auto (5-Class Geometry)**), and click **➕ Detect & Add from Box(es)**. "
+                    "Vertex-preserving extraction keeps corners sharp without circular smoothing."
+                )
+            elif assist_mode.startswith("🪄 1-Click"):
+                st.caption(
+                    "💡 **Tip:** Click once inside the interior of a missed enclosed shape, then press **➕ Add Shape**."
+                )
+            else:
+                st.caption(
+                    "💡 **Tip:** Click corners around a missed triangle/quadrilateral/droplet and press "
+                    "**➕ Add Manual Shape** (`📐 Straight Polygon Edges` keeps exact straight edges between clicks)."
+                )
+        elif is_emulsion_ui:
             st.caption(
                 "🟢 **Thin Teal Outline** = Already detected by AI &nbsp;|&nbsp; "
                 "🟠/🟢 **Solid Fill** = Manual Additions (Orange: Fat Droplets, Green: Unclassified) &nbsp;|&nbsp; "
                 "💡 **Pro-Tip:** Collapse the left sidebar (**<<** at top-left) to view the micrograph in full native 100% resolution. The floating toolbar stays pinned to the top as you scroll!"
             )
+            if assist_mode.startswith("🎨"):
+                st.caption(
+                    "💡 **Tip:** Every segmented particle is painted on the canvas — **green = Unclassified**, "
+                    "orange = fat droplets. Pick a target on the toolbar, click each particle you want to change, "
+                    "then press **✅ Apply Phase to Clicked Particles**."
+                )
+            elif assist_mode.startswith("📦 AI Smart Box"):
+                st.caption("💡 **Tip:** Drag one or more rectangles around droplets, then click **Detect & Add from Box(es)**.")
+            elif assist_mode.startswith("🪄 1-Click"):
+                st.caption("💡 **Tip:** Click once in the center of each missed droplet, then click **Add Droplet**.")
+            else:
+                st.caption("💡 **Tip:** Click points around the droplet. PhasePix will smoothly interpolate exactly through your points (0.0 px shift).")
         else:
             st.caption(
                 "🟢 **Thin Teal Outline** = Already detected by AI &nbsp;|&nbsp; "
                 "🔵/🟠/🟡/🟢 **Solid Fill** = Manual Additions (Blue: Air, Orange: Fat, Gold: Adsorbed Fat, Green: Unclassified) &nbsp;|&nbsp; "
                 "💡 **Pro-Tip:** Collapse the left sidebar (**<<** at top-left) to view the micrograph in full native 100% resolution. The floating toolbar stays pinned to the top as you scroll!"
             )
+            if assist_mode.startswith("🎨"):
+                st.caption(
+                    "💡 **Tip:** Every segmented particle is painted on the canvas — **green = Unclassified**, "
+                    "orange = matrix fat, gold = adsorbed fat, sky-blue = air bubbles. Pick a target on the "
+                    "toolbar, click each particle you want to change, then press "
+                    "**✅ Apply Phase to Clicked Particles**. The dots take the target colour, and "
+                    "**🗑️ Delete (Exclude)** removes the clicked particles from the analysis."
+                )
+            elif assist_mode.startswith("📦 AI Smart Box"):
+                st.caption("💡 **Tip:** Drag one or more rectangles around bubbles/particles, then click **Detect & Add from Box(es)**. SAM AI (or the Scale-Normalized Cellpose fallback) fits the real SEM boundary.")
+            elif assist_mode.startswith("🪄 1-Click"):
+                st.caption(
+                    "💡 **Tip:** Click once in the dark center of each missed bubble/pore, then click **Add Bubble**."
+                )
+            else:
+                st.caption("💡 **Tip:** Click points around the particle. PhasePix will smoothly interpolate exactly through your points (0.0 px shift).")
 
-        if assist_mode.startswith("🎨"):
-            st.caption(
-                "💡 **Tip:** Every segmented particle is painted on the canvas — **green = Unclassified**, "
-                "orange = matrix fat, gold = adsorbed fat, sky-blue = air bubbles. Pick a target on the "
-                "toolbar, click each particle you want to change, then press "
-                "**✅ Apply Phase to Clicked Particles**. The dots take the target colour, and "
-                "**🗑️ Delete (Exclude)** removes the clicked particles from the analysis."
-            )
-        elif assist_mode.startswith("📦 AI Smart Box"):
-            st.caption("💡 **Tip:** Drag one or more rectangles around bubbles/particles, then click **Detect & Add from Box(es)**. SAM AI (or the Scale-Normalized Cellpose fallback) fits the real SEM boundary.")
-        elif assist_mode.startswith("🪄 1-Click"):
-            st.caption(
-                f"💡 **Tip:** Click once in the dark center of each missed {'droplet' if is_emulsion_ui else 'bubble/pore'}, "
-                f"then click **{'Add Droplet' if is_emulsion_ui else 'Add Bubble'}**."
-            )
-        else:
-            st.caption("💡 **Tip:** Click points around the particle. PhasePix will smoothly interpolate exactly through your points (0.0 px shift).")
+        # Drawing mode: rectangles for Smart Box (SAM), clicks for point-based modes
+        # Toggling Straight Polygon Edges must NEVER change drawing_mode or hide point markers.
+        canvas_drawing_mode = "rect" if assist_mode.startswith("📦 AI Smart Box") else "point"
+        canvas_point_radius = max(5, int(round(min(target_w, target_h) / 230.0)))
+        canvas_stroke_width = 2 if canvas_drawing_mode == "rect" else 3
 
-        # Full-width Canvas
+        # Full-width Canvas: keep high-contrast visible point markers across ALL point modes
         if assist_mode.startswith("🎨"):
             # Group Click Mode: the click dots take the colour of the target phase.
-            if click_target_phase == "adsorbed_fat":
+            if str(click_target_phase).lower() in PALETTE_COLORS and str(click_target_phase).lower() in SELF_SHAPING_RGB:
+                _ss_rgb = SELF_SHAPING_RGB[str(click_target_phase).lower()]
+                canvas_fill_color = f"rgba({_ss_rgb[0]}, {_ss_rgb[1]}, {_ss_rgb[2]}, 0.85)"
+                canvas_stroke_color = "#111111" if is_self_shaping_mode else PALETTE_COLORS[str(click_target_phase).lower()]
+            elif click_target_phase == "adsorbed_fat":
                 canvas_fill_color = "rgba(230, 175, 0, 0.45)"
                 canvas_stroke_color = "#E6AF00"
             elif click_target_phase == "corona_fat":
@@ -12419,14 +14444,33 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                 canvas_fill_color = "rgba(0, 191, 255, 0.45)"
                 canvas_stroke_color = "#00BFFF"
             elif "Delete" in str(click_target_phase):
-                canvas_fill_color = "rgba(255, 75, 75, 0.55)"
-                canvas_stroke_color = "#FF4B4B"
+                canvas_fill_color = "rgba(255, 75, 75, 0.88)" if is_self_shaping_mode else "rgba(255, 75, 75, 0.55)"
+                canvas_stroke_color = "#FFFFFF" if is_self_shaping_mode else "#FF4B4B"
+            elif is_self_shaping_mode:
+                canvas_fill_color = "rgba(150, 82, 45, 0.88)"
+                canvas_stroke_color = "#FFFFFF"
             elif is_clsm_mode:
                 canvas_fill_color = "rgba(255, 230, 0, 0.45)"
                 canvas_stroke_color = "#FFE600"
             else:
                 canvas_fill_color = "rgba(50, 205, 50, 0.45)"
                 canvas_stroke_color = "#32CD32"
+        elif str(default_manual_phase).lower() in SELF_SHAPING_RGB:
+            _ss_rgb = SELF_SHAPING_RGB[str(default_manual_phase).lower()]
+            _ss_alpha = 0.28 if canvas_drawing_mode == "rect" else 0.88
+            canvas_fill_color = f"rgba({_ss_rgb[0]}, {_ss_rgb[1]}, {_ss_rgb[2]}, {_ss_alpha})"
+            canvas_stroke_color = (
+                PALETTE_COLORS[str(default_manual_phase).lower()]
+                if canvas_drawing_mode == "rect"
+                else "#111111"
+            )
+        elif default_manual_phase == "Auto (5-Class Geometry)":
+            if canvas_drawing_mode == "rect":
+                canvas_fill_color = "rgba(255, 0, 170, 0.22)"
+                canvas_stroke_color = "#FF00AA"
+            else:
+                canvas_fill_color = "rgba(255, 0, 170, 0.90)"
+                canvas_stroke_color = "#111111"
         elif default_manual_phase == "fat_particles":
             canvas_fill_color = "rgba(255, 165, 0, 0.4)"
             canvas_stroke_color = "#FFA500"
@@ -12440,7 +14484,11 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
             canvas_fill_color = "rgba(255, 242, 32, 0.4)"
             canvas_stroke_color = "#FFF220"
         elif default_manual_phase == "Unclassified":
-            if is_clsm_mode:
+            if is_self_shaping_mode:
+                _u_alpha = 0.28 if canvas_drawing_mode == "rect" else 0.88
+                canvas_fill_color = f"rgba(150, 82, 45, {_u_alpha})"
+                canvas_stroke_color = "#96522D" if canvas_drawing_mode == "rect" else "#FFFFFF"
+            elif is_clsm_mode:
                 canvas_fill_color = "rgba(255, 230, 0, 0.4)"
                 canvas_stroke_color = "#FFE600"
             else:
@@ -12450,39 +14498,27 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
             canvas_fill_color = "rgba(0, 191, 255, 0.4)"
             canvas_stroke_color = "#00BFFF"
 
-        # Drawing mode: rectangles for Smart Box (SAM), clicks for point-based modes
-        canvas_drawing_mode = "rect" if assist_mode.startswith("📦 AI Smart Box") else "point"
-
         curr_ver = int(st.session_state.get("manual_canvas_ver", 0))
-        # STABLE component key: the drawable canvas is never remounted, so the
-        # micrograph background stays mounted and cannot flash white after
-        # st.rerun() (v1.7.4 used to bump a version suffix into the key, which
-        # forced a brand-new component on every Add / Undo / Clear).
+        # STABLE component key + clean empty initial_drawing (no embedded
+        # backgroundImage, because loading backgroundImage inside initial_drawing
+        # triggers Fabric's async loadFromJSON/clear race on first-attempt clicks).
         canvas_widget_key = f"manual_correction_canvas_{image_name}"
-        # The inline data URL is what the component actually paints: fabric loads
-        # `backgroundImage` while parsing initial_drawing, i.e. from memory and
-        # without touching the media file manager.
         canvas_initial_drawing = {
             "version": "4.4.0",
             "objects": [],
-            "backgroundImage": {
-                "type": "image",
-                "src": canvas_bg_data_url,
-                "crossOrigin": None,
-            },
         }
         if curr_ver:
             canvas_initial_drawing["pp_reset_rev"] = int(curr_ver)
         canvas_result = safe_st_canvas(
             fill_color=canvas_fill_color,
-            stroke_width=2,
+            stroke_width=canvas_stroke_width,
             stroke_color=canvas_stroke_color,
             background_image=canvas_bg,
             update_streamlit=True,
             height=target_h,
             width=target_w,
             drawing_mode=canvas_drawing_mode,
-            point_display_radius=4,
+            point_display_radius=canvas_point_radius,
             display_toolbar=False,
             initial_drawing=canvas_initial_drawing,
             key=canvas_widget_key,
@@ -12585,8 +14621,14 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                 )
 
                 if has_raster or has_json:
-                    existing_ids = [item["id"] for item in saved_items]
-                    start_new_id = max(existing_ids, default=10000) + 1
+                    existing_ids = [int(item["id"]) for item in saved_items if item.get("id") is not None]
+                    _max_auto_mask_id = (
+                        int(masks.max())
+                        if (isinstance(masks, np.ndarray) and masks.size)
+                        else 0
+                    )
+                    _manual_id_floor = max(10000, ((_max_auto_mask_id // 10000) + 1) * 10000)
+                    start_new_id = max(existing_ids, default=_manual_id_floor) + 1
 
                     cp_model = None
                     if assist_mode.startswith("📦 AI Smart Box") or assist_mode.startswith("🪄 1-Click"):
@@ -12606,7 +14648,7 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                         pixel_to_um_ratio=pixel_to_um_ratio,
                         start_id=start_new_id,
                         image_data=canvas_result.image_data if has_raster else None,
-                        # Exact Smooth Curve mode -> clean periodic spline through the clicks
+                        # Exact Smooth Curve mode -> straight polygon or periodic spline through clicks
                         assist_mode=(
                             "exact_manual"
                             if assist_mode.startswith("📐 Exact Smooth")
@@ -12615,10 +14657,13 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                         cellpose_model=cp_model,
                         max_air_size_um=max_air_size,
                         target_phase=default_manual_phase,
-                        invert_brightfield=(
-                            invert_brightfield if 'invert_brightfield' in locals() else False
+                        invert_brightfield=bool(
+                            (invert_brightfield if "invert_brightfield" in locals() else False)
+                            or is_self_shaping_mode
                         ),
                         sam_model_type=active_sam_type,
+                        preserve_vertices=bool(is_self_shaping_mode),
+                        straight_polygon_edges=bool(straight_polygon_edges),
                     )
 
                     if parsed_metrics:
@@ -12629,18 +14674,30 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                                     if pixel_to_um_ratio > 0
                                     else 0.0
                                 )
+                            if is_self_shaping_mode:
+                                try:
+                                    _poly_pts = np.asarray(p.get("points"), dtype=np.float32)
+                                    if _poly_pts.ndim == 2 and _poly_pts.shape[0] >= 3:
+                                        _ss_man_desc = _contour_shape_descriptors(
+                                            _poly_pts,
+                                            area_px_fallback=float(m.get("area_px", 0.0)),
+                                            pixel_to_um_ratio=float(pixel_to_um_ratio),
+                                        )
+                                        m.update(_ss_man_desc)
+                                except Exception:
+                                    pass
                             st.session_state[manual_items_key].append({
                                 "id": m["id"],
                                 "metrics": m,
                                 "polygon": p,
                                 "assigned_class": (
                                     default_manual_phase
-                                    if default_manual_phase != "Auto (by Min/Max Size)"
-                                    else "air_bubbles"
+                                    if default_manual_phase not in ("Auto (by Min/Max Size)", "Auto (5-Class Geometry)")
+                                    else ("sphere" if is_self_shaping_mode else "air_bubbles")
                                 ),
                             })
 
-                            if default_manual_phase != "Auto (by Min/Max Size)":
+                            if default_manual_phase not in ("Auto (by Min/Max Size)", "Auto (5-Class Geometry)"):
                                 if "manual_phase_overrides" not in st.session_state:
                                     st.session_state["manual_phase_overrides"] = {}
                                 st.session_state["manual_phase_overrides"][m["id"]] = default_manual_phase
@@ -12683,8 +14740,13 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
             if current_saved_items:
                 # Lookup current metrics and phase classifications from classified_df
                 cf_lookup = {}
-                if not classified_df.empty:
-                    cf_manual = classified_df[classified_df["id"] >= 10000]
+                _summary_manual_ids = {
+                    int(it["id"])
+                    for it in current_saved_items
+                    if isinstance(it, dict) and it.get("id") is not None
+                }
+                if not classified_df.empty and _summary_manual_ids:
+                    cf_manual = classified_df[classified_df["id"].isin(_summary_manual_ids)]
                     for _, r in cf_manual.iterrows():
                         cf_lookup[int(r["id"])] = {
                             "diameter_um": float(r["diameter_um"]),
@@ -12715,6 +14777,9 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                         # Confocal Fluorescence only allows silica / Unclassified.
                         if curr_phase not in [CLSM_PHASE_KEY, "Unclassified"]:
                             curr_phase = CLSM_PHASE_KEY
+                    elif is_self_shaping_mode:
+                        if curr_phase not in [*SELF_SHAPING_CLASSES, "Unclassified"]:
+                            curr_phase = "Unclassified"
                     elif is_emulsion_ui:
                         # Single-phase Emulsion only allows fat droplets / Unclassified
                         if curr_phase not in ["fat_particles", "Unclassified"]:
@@ -12767,15 +14832,19 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                                 [CLSM_PHASE_KEY, "Unclassified"]
                                 if is_clsm_mode
                                 else (
-                                    ["fat_particles", "Unclassified"]
-                                    if is_emulsion_ui
-                                    else [
-                                        "air_bubbles",
-                                        "fat_particles",
-                                        "adsorbed_fat",
-                                        "corona_fat",
-                                        "Unclassified",
-                                    ]
+                                    [*SELF_SHAPING_CLASSES, "Unclassified"]
+                                    if is_self_shaping_mode
+                                    else (
+                                        ["fat_particles", "Unclassified"]
+                                        if is_emulsion_ui
+                                        else [
+                                            "air_bubbles",
+                                            "fat_particles",
+                                            "adsorbed_fat",
+                                            "corona_fat",
+                                            "Unclassified",
+                                        ]
+                                    )
                                 )
                             ),
                             required=True,
@@ -12821,10 +14890,17 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
 
                 with col_clear:
                     if st.button("🗑️ Clear All Manual", type="secondary", use_container_width=True):
+                        _cleared_manual_ids = {
+                            int(it["id"])
+                            for it in current_saved_items
+                            if isinstance(it, dict) and it.get("id") is not None
+                        }
                         st.session_state[manual_items_key] = []
                         if "manual_phase_overrides" in st.session_state:
                             st.session_state["manual_phase_overrides"] = {
-                                k: v for k, v in st.session_state["manual_phase_overrides"].items() if k < 10000
+                                k: v
+                                for k, v in st.session_state["manual_phase_overrides"].items()
+                                if int(k) not in _cleared_manual_ids
                             }
                         st.session_state["manual_canvas_ver"] = curr_ver + 1
                         st.rerun()
@@ -12900,12 +14976,108 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                 **_FULL_WIDTH_IMAGE_KWARGS,
             )
 
+        if is_self_shaping_mode:
+            st.markdown("---")
+            _active_series = sanitize_model_name(
+                st.session_state.get("ss_ml_active_series_name")
+                or get_latest_series_name(DEFAULT_SELF_SHAPING_MODELS_DIR)
+            )
+            _mc_bank_path = get_bank_path(_active_series, DEFAULT_SELF_SHAPING_MODELS_DIR)
+            _mc_bank_df = load_training_bank(_mc_bank_path)
+            st.info(
+                f"🧠 **Visual Verification & Few-Shot Model Training Studio** (`{_active_series}`, "
+                f"**{len(_mc_bank_df):,}** samples) lives in **📊 Interactive Dashboard → "
+                "🖼️ Visual QC & Few-Shot Shape Training Studio**.",
+                icon="🧠",
+            )
+            _mc_flash = st.session_state.pop("_ss_ml_hub_flash", None)
+            if _mc_flash:
+                st.success(_mc_flash, icon="✅")
+            _mc_b1, _mc_b2 = st.columns(2)
+            with _mc_b1:
+                if st.button(
+                    "🖼️ Open Visual QC & Shape Training Studio",
+                    use_container_width=True,
+                    key="ss_mc_open_studio_btn",
+                ):
+                    st.session_state["open_shape_training_studio"] = True
+                    st.session_state["_pending_navigation_tab"] = "📊 Interactive Dashboard"
+                    st.rerun()
+            with _mc_b2:
+                if st.button(
+                    "➕ Save Manual Canvas Edits to Training Bank",
+                    use_container_width=True,
+                    disabled=(not SHAPE_ML_AVAILABLE or classified_df.empty),
+                    key="ss_mc_save_edits_btn",
+                ):
+                    _n_up, _tot_b = _save_manual_canvas_edits_to_bank(
+                        classified_df,
+                        manual_items_key,
+                        active_manual_polygons,
+                        float(pixel_to_um_ratio),
+                        _mc_bank_path,
+                        image_name,
+                    )
+                    if _n_up == 0:
+                        st.info(
+                            "No manual corrections or added objects on this image yet. "
+                            "Use 🎨 Click to Reclassify, 📦 AI Smart Box, or 📐 Exact Smooth Curve first.",
+                            icon="💡",
+                        )
+                    else:
+                        st.session_state["_ss_ml_hub_flash"] = (
+                            f"Saved {_n_up} manual edit(s) from `{image_name}` to `{_mc_bank_path.name}` "
+                            f"(bank total: {_tot_b:,})."
+                        )
+                        st.rerun()
+
     # ---------------- TAB 3: DETAILED METRICS & TABLES ----------------
     elif active_tab == "🔬 Metrics":
         st.subheader("Granulometry & Phase Metrics")
         if classified_df.empty:
             st.warning("No data available.")
         else:
+            if is_self_shaping_mode:
+                st.markdown("#### 🔷 Geometric Shape Composition & Summary")
+                shape_sum_metrics = summarize_self_shaping_classes(classified_df)
+                fig_shape_met, _ = plot_shape_composition(shape_sum_metrics, dpi=130)
+                st.pyplot(fig_shape_met, use_container_width=True)
+                buf_shape_met = io.BytesIO()
+                fig_shape_met.savefig(buf_shape_met, format="png", dpi=300, bbox_inches="tight")
+                plt.close(fig_shape_met)
+
+                col_met_png, col_met_csv = st.columns(2)
+                with col_met_png:
+                    st.download_button(
+                        label="📥 Download Shape Composition Plot (PNG)",
+                        data=buf_shape_met.getvalue(),
+                        file_name=f"phasepix_shape_composition_{clean_stem}.png",
+                        mime="image/png",
+                        use_container_width=True,
+                        key=f"dl_shape_comp_png_met_{clean_stem}",
+                    )
+                with col_met_csv:
+                    st.download_button(
+                        label="📥 Download Shape Summary Table (CSV)",
+                        data=shape_sum_metrics.to_csv(index=False).encode("utf-8"),
+                        file_name=f"phasepix_shape_summary_{clean_stem}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key=f"dl_shape_sum_csv_met_{clean_stem}",
+                    )
+                st.dataframe(
+                    _format_shape_summary_for_ui(shape_sum_metrics),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                st.caption(
+                    "*Note: Moment diameters D[3,2] and D[4,3] assume spherical 3D geometry "
+                    "and are therefore reported strictly for Spheres; anisotropic shapes "
+                    "are characterized by projected area, equivalent 2D diameter d_eq, "
+                    "major/minor axes (L, W), and aspect ratio.*"
+                )
+                st.divider()
+
             st.markdown("#### 📐 Advanced Granulometry Metrics ($D[3,2], D[4,3], D_{10}, D_{50}, D_{90}$)")
             st.markdown(
                 "Key colloidal and microstructural dispersion metrics calculated per phase and overall: "
@@ -12945,6 +15117,14 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
             with c_left:
                 st.markdown("#### Individual Particle Measurements")
                 st.dataframe(classified_df, use_container_width=True, height=340)
+                st.download_button(
+                    label="📥 Download Individual Particle Metrics (CSV)",
+                    data=classified_df.to_csv(index=False).encode("utf-8"),
+                    file_name=f"phasepix_morphology_metrics_{clean_stem}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                    key=f"dl_indiv_metrics_csv_{clean_stem}",
+                )
             with c_right:
                 st.markdown("#### Morphological Summary")
                 stats_summary = classified_df.groupby("phase_class").agg(
@@ -14479,6 +16659,56 @@ div[data-testid="stVerticalBlock"] > div:has(div.sticky-toolbar-marker) {
                 "Silica Count": silica_count,
                 "Show Silica": bool(show_fat),
                 "Silica Opacity": float(fat_opacity),
+            })
+        elif is_self_shaping_mode:
+            _ss_manifest_df = summarize_self_shaping_classes(classified_df)
+            _ss_manifest_summary = {}
+            for _, _ss_row in _ss_manifest_df.iterrows():
+                _d32_val = _ss_row["D[3,2] (µm)"]
+                _d43_val = _ss_row["D[4,3] (µm)"]
+                _ss_manifest_summary[str(_ss_row["Shape Class"])] = {
+                    "count": int(_ss_row["Count (n)"]),
+                    "count_share_pct": float(_ss_row["Count Share (%)"]),
+                    "area_share_pct": float(_ss_row["Area Share (%)"]),
+                    "mean_d_eq_um": float(_ss_row["Mean d_eq (µm)"]),
+                    "mean_area_um2": float(_ss_row["Mean Area (µm²)"]),
+                    "d32_um": (
+                        float(_d32_val)
+                        if pd.notna(_d32_val) and np.isfinite(float(_d32_val))
+                        else None
+                    ),
+                    "d43_um": (
+                        float(_d43_val)
+                        if pd.notna(_d43_val) and np.isfinite(float(_d43_val))
+                        else None
+                    ),
+                    "mean_length_um": float(_ss_row["Mean Length L (µm)"]),
+                    "mean_width_um": float(_ss_row["Mean Width W (µm)"]),
+                    "mean_aspect_ratio": float(_ss_row["Mean Aspect Ratio"]),
+                }
+            _ss_manifest_summary["Unclassified Count"] = int(unclass_count)
+            _ss_manifest_thresh = {
+                "Classifier Engine": _active_ss_engine_label,
+                "Min Classification Diameter (px)": int(ss_min_px),
+                "Rod Min Aspect Ratio (L/W)": float(ss_rod_ar),
+                "Triangle Min Triangularity": float(ss_tri_min),
+                "Quadrilateral Min Rectangularity": float(ss_quad_min),
+                "Min Convexity / Solidity": float(ss_min_solidity),
+                "Particle Size Range (µm)": f"{min_fat_size:.2f} - {max_fat_size:.2f}",
+                "Excluded by Size Filter (Debris)": int(size_filtered_debris_count),
+            }
+            if _active_ss_ml_bundle is not None:
+                _ml_cv_meta = _active_ss_ml_bundle.get("cv_metrics", {})
+                _ss_manifest_thresh.update({
+                    "Trained ML Model Name": str(_active_ss_ml_bundle.get("model_name", "")),
+                    "ML CV Macro-F1": float(_ml_cv_meta.get("macro_f1", 0.0)),
+                    "ML Training Samples (n)": int(_active_ss_ml_bundle.get("n_samples", 0)),
+                    "ML Training Images (n)": int(_active_ss_ml_bundle.get("n_images", 0)),
+                    "Min ML Confidence": float(ss_ml_min_conf),
+                })
+            session_meta.update({
+                "Self-Shaping Geometry Thresholds": _ss_manifest_thresh,
+                "Self-Shaping Class Summary": _ss_manifest_summary,
             })
 
         # Генерація гарно відформатованого тексту для експорту
